@@ -141,7 +141,6 @@ static bool find_changed_run(const Terminal *terminal,
 #ifdef _WIN32
 
 #define WIN32_LEAN_AND_MEAN
-#include <conio.h>
 #include <windows.h>
 
 /* Percent of the character cell filled by the console cursor (bottom-up). */
@@ -451,64 +450,122 @@ bool terminal_present(Terminal *terminal, const Screen *screen)
     return true;
 }
 
-Input terminal_read_input(int timeout_ms)
+static Input decode_windows_key(const KEY_EVENT_RECORD *event)
 {
-    Input input = {.key = KEY_NONE, .character = '\0'};
-
-    if (timeout_ms >= 0) {
-        int elapsed = 0;
-        while (!_kbhit()) {
-            if (elapsed >= timeout_ms) {
-                return input;
-            }
-            int slice = timeout_ms - elapsed;
-            if (slice > 50) {
-                slice = 50;
-            }
-            Sleep((DWORD)slice);
-            elapsed += slice;
-        }
-    }
-
-    int key = _getch();
-    if (key == 0 || key == 224) {
-        switch (_getch()) {
-            case 60: input.key = KEY_F2; break;
-            case 61: input.key = KEY_F3; break;
-            case 65: input.key = KEY_F7; break;
-            case 66: input.key = KEY_F8; break;
-            case 68: input.key = KEY_F10; break;
-            case 104: input.key = KEY_ALT_F1; break;
-            case 105: input.key = KEY_ALT_F2; break;
-            case 71: input.key = KEY_HOME; break;
-            case 72: input.key = KEY_UP; break;
-            case 73: input.key = KEY_PAGE_UP; break;
-            case 75: input.key = KEY_LEFT; break;
-            case 77: input.key = KEY_RIGHT; break;
-            case 79: input.key = KEY_END; break;
-            case 80: input.key = KEY_DOWN; break;
-            case 81: input.key = KEY_PAGE_DOWN; break;
-            default: break;
-        }
+    Input input = {.key = KEY_NONE, .character = '\0', .alt = false, .ctrl = false};
+    if (!event->bKeyDown) {
         return input;
     }
 
-    switch (key) {
-        case 3: input.key = KEY_QUIT; break;
-        case 8: input.key = KEY_BACKSPACE; break;
-        case 9: input.key = KEY_TAB; break;
-        case 13: input.key = KEY_ENTER; break;
-        case 15: input.key = KEY_TOGGLE_USER_SCREEN; break;
-        case 18: input.key = KEY_REFRESH; break;
-        case 27: input.key = KEY_ESCAPE; break;
-        default:
-            if (key >= 32 && key < 127) {
-                input.key = KEY_CHAR;
-                input.character = (char)key;
-            }
-            break;
+    const DWORD control = event->dwControlKeyState;
+    const bool alt = (control & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+    const bool ctrl = (control & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+    const WORD vk = event->wVirtualKeyCode;
+    WCHAR unicode = event->uChar.UnicodeChar;
+
+    input.alt = alt;
+    input.ctrl = ctrl;
+
+    if (alt && !ctrl) {
+        if (vk == VK_F1) {
+            input.key = KEY_ALT_F1;
+            return input;
+        }
+        if (vk == VK_F2) {
+            input.key = KEY_ALT_F2;
+            return input;
+        }
+    }
+
+    if (ctrl && !alt) {
+        switch (vk) {
+            case VK_F3: input.key = KEY_CTRL_F3; return input;
+            case VK_F4: input.key = KEY_CTRL_F4; return input;
+            case VK_F5: input.key = KEY_CTRL_F5; return input;
+            case VK_F6: input.key = KEY_CTRL_F6; return input;
+            case VK_F7: input.key = KEY_CTRL_F7; return input;
+            case VK_F8: input.key = KEY_CTRL_F8; return input;
+            case VK_F9: input.key = KEY_CTRL_F9; return input;
+            case 'C': input.key = KEY_QUIT; return input;
+            case 'O': input.key = KEY_TOGGLE_USER_SCREEN; return input;
+            case 'R': input.key = KEY_REFRESH; return input;
+            default: break;
+        }
+    }
+
+    switch (vk) {
+        case VK_UP: input.key = KEY_UP; return input;
+        case VK_DOWN: input.key = KEY_DOWN; return input;
+        case VK_LEFT: input.key = KEY_LEFT; return input;
+        case VK_RIGHT: input.key = KEY_RIGHT; return input;
+        case VK_HOME: input.key = KEY_HOME; return input;
+        case VK_END: input.key = KEY_END; return input;
+        case VK_PRIOR: input.key = KEY_PAGE_UP; return input;
+        case VK_NEXT: input.key = KEY_PAGE_DOWN; return input;
+        case VK_TAB: input.key = KEY_TAB; return input;
+        case VK_ESCAPE: input.key = KEY_ESCAPE; return input;
+        case VK_BACK: input.key = KEY_BACKSPACE; return input;
+        case VK_F2: input.key = KEY_F2; return input;
+        case VK_F3: input.key = KEY_F3; return input;
+        case VK_F7: input.key = KEY_F7; return input;
+        case VK_F8: input.key = KEY_F8; return input;
+        case VK_F10: input.key = KEY_F10; return input;
+        case VK_RETURN: input.key = KEY_ENTER; return input;
+        default: break;
+    }
+
+    if (unicode == 0 && alt && !ctrl) {
+        if (vk >= 'A' && vk <= 'Z') {
+            unicode = (WCHAR)(vk - 'A' + 'a');
+        } else if (vk >= '0' && vk <= '9') {
+            unicode = (WCHAR)vk;
+        }
+    }
+
+    if (unicode >= 32 && unicode < 127) {
+        input.key = KEY_CHAR;
+        input.character = (char)unicode;
     }
     return input;
+}
+
+Input terminal_read_input(int timeout_ms)
+{
+    Input input = {.key = KEY_NONE, .character = '\0', .alt = false, .ctrl = false};
+    HANDLE input_handle = GetStdHandle(STD_INPUT_HANDLE);
+    if (input_handle == NULL || input_handle == INVALID_HANDLE_VALUE) {
+        return input;
+    }
+
+    for (;;) {
+        DWORD wait = WaitForSingleObject(input_handle,
+                                         timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        if (wait != WAIT_OBJECT_0) {
+            return input;
+        }
+
+        INPUT_RECORD record;
+        DWORD read_count = 0;
+        if (!ReadConsoleInputW(input_handle, &record, 1, &read_count) || read_count == 0) {
+            return input;
+        }
+
+        if (record.EventType != KEY_EVENT) {
+            if (timeout_ms >= 0) {
+                timeout_ms = 0;
+            }
+            continue;
+        }
+
+        input = decode_windows_key(&record.Event.KeyEvent);
+        if (input.key != KEY_NONE) {
+            return input;
+        }
+
+        if (timeout_ms >= 0) {
+            timeout_ms = 0;
+        }
+    }
 }
 
 #else
@@ -844,33 +901,42 @@ static int read_byte(void)
     return count == 1 ? value : -1;
 }
 
-static Key read_escape_sequence(void)
+static void read_escape_sequence(Input *input)
 {
     if (!byte_available(20)) {
-        return KEY_ESCAPE;
+        input->key = KEY_ESCAPE;
+        return;
     }
 
     int second = read_byte();
     if (second != '[' && second != 'O') {
-        return KEY_ESCAPE;
+        if (second >= 32 && second < 127) {
+            input->key = KEY_CHAR;
+            input->character = (char)second;
+            input->alt = true;
+            return;
+        }
+        input->key = KEY_ESCAPE;
+        return;
     }
     if (!byte_available(20)) {
-        return KEY_ESCAPE;
+        input->key = KEY_ESCAPE;
+        return;
     }
 
     int third = read_byte();
     switch (third) {
-        case 'A': return KEY_UP;
-        case 'B': return KEY_DOWN;
-        case 'C': return KEY_RIGHT;
-        case 'D': return KEY_LEFT;
-        case 'F': return KEY_END;
-        case 'H': return KEY_HOME;
+        case 'A': input->key = KEY_UP; return;
+        case 'B': input->key = KEY_DOWN; return;
+        case 'C': input->key = KEY_RIGHT; return;
+        case 'D': input->key = KEY_LEFT; return;
+        case 'F': input->key = KEY_END; return;
+        case 'H': input->key = KEY_HOME; return;
         default: break;
     }
 
     if (third < '0' || third > '9') {
-        return KEY_NONE;
+        return;
     }
 
     int number = third - '0';
@@ -897,45 +963,78 @@ static Key read_escape_sequence(void)
         if (value == '~') {
             if (modifier == 3) {
                 switch (number) {
-                    case 11: return KEY_ALT_F1;
-                    case 12: return KEY_ALT_F2;
-                    default: return KEY_NONE;
+                    case 11: input->key = KEY_ALT_F1; return;
+                    case 12: input->key = KEY_ALT_F2; return;
+                    default: return;
+                }
+            }
+            if (modifier == 5) {
+                switch (number) {
+                    case 13: input->key = KEY_CTRL_F3; return;
+                    case 14: input->key = KEY_CTRL_F4; return;
+                    case 15: input->key = KEY_CTRL_F5; return;
+                    case 17: input->key = KEY_CTRL_F6; return;
+                    case 18: input->key = KEY_CTRL_F7; return;
+                    case 19: input->key = KEY_CTRL_F8; return;
+                    case 20: input->key = KEY_CTRL_F9; return;
+                    default: return;
                 }
             }
             switch (number) {
                 case 1:
-                case 7: return KEY_HOME;
+                case 7: input->key = KEY_HOME; return;
                 case 4:
-                case 8: return KEY_END;
-                case 5: return KEY_PAGE_UP;
-                case 6: return KEY_PAGE_DOWN;
-                case 12: return KEY_F2;
-                case 13: return KEY_F3;
-                case 18: return KEY_F7;
-                case 19: return KEY_F8;
-                case 21: return KEY_F10;
-                default: return KEY_NONE;
+                case 8: input->key = KEY_END; return;
+                case 5: input->key = KEY_PAGE_UP; return;
+                case 6: input->key = KEY_PAGE_DOWN; return;
+                case 12: input->key = KEY_F2; return;
+                case 13: input->key = KEY_F3; return;
+                case 18: input->key = KEY_F7; return;
+                case 19: input->key = KEY_F8; return;
+                case 21: input->key = KEY_F10; return;
+                default: return;
             }
         }
 
-        if (modifier == 3 && number == 1) {
-            if (value == 'P') {
-                return KEY_ALT_F1;
+        if (number == 1) {
+            if (modifier == 3) {
+                if (value == 'P') {
+                    input->key = KEY_ALT_F1;
+                    return;
+                }
+                if (value == 'Q') {
+                    input->key = KEY_ALT_F2;
+                    return;
+                }
             }
-            if (value == 'Q') {
-                return KEY_ALT_F2;
+            if (modifier == 5) {
+                if (value == 'R') {
+                    input->key = KEY_CTRL_F3;
+                    return;
+                }
+                if (value == 'S') {
+                    input->key = KEY_CTRL_F4;
+                    return;
+                }
+            }
+            switch (value) {
+                case 'A': input->key = KEY_UP; return;
+                case 'B': input->key = KEY_DOWN; return;
+                case 'C': input->key = KEY_RIGHT; return;
+                case 'D': input->key = KEY_LEFT; return;
+                case 'H': input->key = KEY_HOME; return;
+                case 'F': input->key = KEY_END; return;
+                default: return;
             }
         }
 
-        return KEY_NONE;
+        return;
     }
-
-    return KEY_NONE;
 }
 
 Input terminal_read_input(int timeout_ms)
 {
-    Input input = {.key = KEY_NONE, .character = '\0'};
+    Input input = {.key = KEY_NONE, .character = '\0', .alt = false, .ctrl = false};
     if (timeout_ms >= 0 && !byte_available(timeout_ms)) {
         return input;
     }
@@ -965,7 +1064,7 @@ Input terminal_read_input(int timeout_ms)
             input.key = KEY_REFRESH;
             break;
         case 27:
-            input.key = read_escape_sequence();
+            read_escape_sequence(&input);
             break;
         default:
             if (key >= 32 && key < 127) {

@@ -28,6 +28,13 @@ typedef enum {
     KEY_F7,
     KEY_F8,
     KEY_F10,
+    KEY_CTRL_F3,
+    KEY_CTRL_F4,
+    KEY_CTRL_F5,
+    KEY_CTRL_F6,
+    KEY_CTRL_F7,
+    KEY_CTRL_F8,
+    KEY_CTRL_F9,
     KEY_ALT_F1,
     KEY_ALT_F2,
     KEY_QUIT,
@@ -39,6 +46,8 @@ typedef enum {
 typedef struct {
     Key key;
     char character;
+    bool alt;
+    bool ctrl;
 } Input;
 
 typedef enum {

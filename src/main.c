@@ -47,6 +47,9 @@
 #define DIALOG_MIN_WIDTH 20
 #define DIALOG_HEIGHT_WITH_BODY 7
 #define DIALOG_HEIGHT_SIMPLE 5
+#define FAST_FIND_WIDTH 22
+#define FAST_FIND_HEIGHT 3
+#define FAST_FIND_FIELD_WIDTH 18
 #define DRIVE_ITEM_WIDTH 4
 #define ROOT_CAPACITY 32
 #define ROOT_PATH_CAPACITY 64
@@ -57,11 +60,24 @@ typedef enum {
     ENTRY_FILE
 } EntryKind;
 
+typedef enum {
+    SORT_BY_NAME = 0,
+    SORT_BY_EXTENSION,
+    SORT_BY_WRITE_TIME,
+    SORT_BY_SIZE,
+    SORT_UNSORTED,
+    SORT_BY_CREATION_TIME,
+    SORT_BY_ACCESS_TIME
+} SortMode;
+
 typedef struct {
     char *name;
     EntryKind kind;
     int64_t size;
     time_t modified_at;
+    time_t created_at;
+    time_t accessed_at;
+    size_t load_index;
     bool size_known;
     bool executable;
     bool hidden;
@@ -86,6 +102,8 @@ typedef struct {
     int64_t total_file_size;
     char status[STATUS_CAPACITY];
     bool show_hidden;
+    SortMode sort_mode;
+    bool sort_reverse;
     CursorMemory cursor_memory[PANEL_CURSOR_MEMORY];
     size_t cursor_memory_count;
 } Panel;
@@ -117,7 +135,8 @@ typedef enum {
     DIALOG_MAKE_FOLDER,
     DIALOG_DELETE,
     DIALOG_QUIT,
-    DIALOG_CHANGE_DRIVE
+    DIALOG_CHANGE_DRIVE,
+    DIALOG_FAST_FIND
 } DialogKind;
 
 typedef struct {
@@ -590,23 +609,32 @@ static void panel_clear_zip(Panel *panel)
 
 static void panel_format_location(const Panel *panel, char *output, size_t capacity)
 {
+    if (capacity == 0) {
+        return;
+    }
     if (panel->zip_prefix[0] == '\0') {
         snprintf(output, capacity, "%s", panel->path);
         return;
     }
 
-    char prefix[PATH_MAX];
-    snprintf(prefix, sizeof(prefix), "%s", panel->zip_prefix);
-    size_t length = strlen(prefix);
-    if (length > 0 && prefix[length - 1] == '/') {
-        prefix[length - 1] = '\0';
+    size_t used = 0;
+    for (const char *path = panel->path; *path != '\0' && used + 1u < capacity; ++path) {
+        output[used++] = *path;
     }
-    for (char *cursor = prefix; *cursor != '\0'; ++cursor) {
-        if (*cursor == '/') {
-            *cursor = path_separator();
+    if (used + 1u < capacity) {
+        output[used++] = path_separator();
+    }
+    for (const char *prefix = panel->zip_prefix; *prefix != '\0' && used + 1u < capacity;) {
+        char character = *prefix++;
+        if (*prefix == '\0' && (character == '/' || character == '\\')) {
+            break;
         }
+        if (character == '/') {
+            character = path_separator();
+        }
+        output[used++] = character;
     }
-    snprintf(output, capacity, "%s%c%s", panel->path, path_separator(), prefix);
+    output[used] = '\0';
 }
 
 static const char *path_base_name(const char *path)
@@ -655,6 +683,7 @@ static bool panel_add_entry(Panel *panel, FileEntry entry)
         panel->entry_capacity = new_capacity;
     }
 
+    entry.load_index = panel->entry_count;
     panel->entries[panel->entry_count++] = entry;
     return true;
 }
@@ -701,6 +730,27 @@ static void file_attributes(const char *full_path,
 }
 #endif
 
+static Panel *g_sort_panel;
+
+/* Order matches SortMode / FAR Ctrl+F3..F9 letters. */
+static const char SORT_LETTERS[] = {'n', 'e', 'w', 's', 'u', 'c', 'a'};
+_Static_assert(sizeof(SORT_LETTERS) == (size_t)SORT_BY_ACCESS_TIME + 1u,
+               "SORT_LETTERS must match SortMode");
+
+static const char *file_extension(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL || dot == name) {
+        return "";
+    }
+    return dot + 1;
+}
+
+static int compare_ordered(int64_t left, int64_t right)
+{
+    return (left > right) - (left < right);
+}
+
 static int compare_entries(const void *left_pointer, const void *right_pointer)
 {
     const FileEntry *left = left_pointer;
@@ -709,7 +759,85 @@ static int compare_entries(const void *left_pointer, const void *right_pointer)
     if (left->kind != right->kind) {
         return (int)left->kind - (int)right->kind;
     }
-    return compare_names(left->name, right->name);
+
+    int result = 0;
+    switch (g_sort_panel->sort_mode) {
+        case SORT_BY_EXTENSION:
+            result = compare_names(file_extension(left->name), file_extension(right->name));
+            break;
+        case SORT_BY_WRITE_TIME:
+            result = compare_ordered((int64_t)left->modified_at, (int64_t)right->modified_at);
+            break;
+        case SORT_BY_SIZE:
+            result = compare_ordered(left->size, right->size);
+            break;
+        case SORT_UNSORTED:
+            result = compare_ordered((int64_t)left->load_index, (int64_t)right->load_index);
+            break;
+        case SORT_BY_CREATION_TIME:
+            result = compare_ordered((int64_t)left->created_at, (int64_t)right->created_at);
+            break;
+        case SORT_BY_ACCESS_TIME:
+            result = compare_ordered((int64_t)left->accessed_at, (int64_t)right->accessed_at);
+            break;
+        case SORT_BY_NAME:
+            result = compare_names(left->name, right->name);
+            break;
+    }
+
+    if (result == 0 && g_sort_panel->sort_mode != SORT_BY_NAME &&
+        g_sort_panel->sort_mode != SORT_UNSORTED) {
+        result = compare_names(left->name, right->name);
+    }
+    if (g_sort_panel->sort_reverse) {
+        result = -result;
+    }
+    return result;
+}
+
+static void panel_apply_sort(Panel *panel)
+{
+    if (panel->entry_count <= 1) {
+        return;
+    }
+    g_sort_panel = panel;
+    qsort(panel->entries, panel->entry_count, sizeof(*panel->entries), compare_entries);
+    g_sort_panel = NULL;
+}
+
+static char panel_sort_letter(const Panel *panel)
+{
+    char letter = SORT_LETTERS[panel->sort_mode];
+    if (panel->sort_reverse) {
+        letter = (char)toupper((unsigned char)letter);
+    }
+    return letter;
+}
+
+static void panel_set_sort_mode(Panel *panel, SortMode mode)
+{
+    if (panel->sort_mode == mode) {
+        panel->sort_reverse = !panel->sort_reverse;
+    } else {
+        panel->sort_mode = mode;
+        panel->sort_reverse = mode == SORT_BY_WRITE_TIME || mode == SORT_BY_SIZE ||
+                              mode == SORT_BY_CREATION_TIME || mode == SORT_BY_ACCESS_TIME;
+    }
+    panel_apply_sort(panel);
+}
+
+static SortMode sort_mode_for_key(Key key)
+{
+    switch (key) {
+        case KEY_CTRL_F3: return SORT_BY_NAME;
+        case KEY_CTRL_F4: return SORT_BY_EXTENSION;
+        case KEY_CTRL_F5: return SORT_BY_WRITE_TIME;
+        case KEY_CTRL_F6: return SORT_BY_SIZE;
+        case KEY_CTRL_F7: return SORT_UNSORTED;
+        case KEY_CTRL_F8: return SORT_BY_CREATION_TIME;
+        case KEY_CTRL_F9: return SORT_BY_ACCESS_TIME;
+        default: return SORT_BY_NAME;
+    }
 }
 
 static void panel_remember_cursor(Panel *panel)
@@ -780,6 +908,78 @@ static void panel_select_name(Panel *panel, const char *name)
     }
 }
 
+static bool match_glob_ci(const char *pattern, const char *text)
+{
+    while (*pattern != '\0') {
+        if (*pattern == '*') {
+            ++pattern;
+            if (*pattern == '\0') {
+                return true;
+            }
+            while (*text != '\0') {
+                if (match_glob_ci(pattern, text)) {
+                    return true;
+                }
+                ++text;
+            }
+            return match_glob_ci(pattern, text);
+        }
+
+        if (*text == '\0') {
+            return false;
+        }
+        if (*pattern != '?' &&
+            tolower((unsigned char)*pattern) != tolower((unsigned char)*text)) {
+            return false;
+        }
+        ++pattern;
+        ++text;
+    }
+    return *text == '\0';
+}
+
+static bool panel_fast_find(Panel *panel, const char *pattern, bool next)
+{
+    if (panel->entry_count == 0) {
+        return false;
+    }
+
+    char mask[DIALOG_TEXT_CAPACITY + 2];
+    if (snprintf(mask, sizeof(mask), "%s*", pattern) >= (int)sizeof(mask)) {
+        return false;
+    }
+
+    const size_t count = panel->entry_count;
+    size_t start = next ? (panel->selected + 1) % count : panel->selected;
+
+    for (size_t step = 0; step < count; ++step) {
+        size_t index = (start + step) % count;
+        const FileEntry *entry = &panel->entries[index];
+        if (entry->kind == ENTRY_PARENT) {
+            continue;
+        }
+        if (match_glob_ci(mask, entry->name)) {
+            panel->selected = index;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fast_find_append_char(App *app, char character)
+{
+    char text[DIALOG_TEXT_CAPACITY];
+    if (snprintf(text, sizeof(text), "%s%c", app->dialog.text, character) >=
+        (int)sizeof(text)) {
+        return false;
+    }
+    if (!panel_fast_find(&app->panels[app->active_panel], text, false)) {
+        return false;
+    }
+    snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", text);
+    return true;
+}
+
 static bool panel_load(Panel *panel, const char *requested_path)
 {
     char canonical_path[PATH_MAX];
@@ -825,6 +1025,8 @@ static bool panel_load(Panel *panel, const char *requested_path)
 
     if (!path_is_root(panel->path)) {
         time_t parent_modified_at = 0;
+        time_t parent_created_at = 0;
+        time_t parent_accessed_at = 0;
         char parent_path[PATH_MAX];
         if (path_join(parent_path, sizeof(parent_path), canonical_path, "..")) {
 #ifdef _WIN32
@@ -833,11 +1035,15 @@ static bool panel_load(Panel *panel, const char *requested_path)
             if (utf8_to_wide(parent_path, wide_parent, PATH_MAX) &&
                 GetFileAttributesExW(wide_parent, GetFileExInfoStandard, &parent_data)) {
                 parent_modified_at = filetime_to_time_t(parent_data.ftLastWriteTime);
+                parent_created_at = filetime_to_time_t(parent_data.ftCreationTime);
+                parent_accessed_at = filetime_to_time_t(parent_data.ftLastAccessTime);
             }
 #else
             struct stat parent_metadata = {0};
             if (stat(parent_path, &parent_metadata) == 0) {
                 parent_modified_at = parent_metadata.st_mtime;
+                parent_created_at = parent_metadata.st_ctime;
+                parent_accessed_at = parent_metadata.st_atime;
             }
 #endif
         }
@@ -847,6 +1053,8 @@ static bool panel_load(Panel *panel, const char *requested_path)
             .kind = ENTRY_PARENT,
             .size = 0,
             .modified_at = parent_modified_at,
+            .created_at = parent_created_at,
+            .accessed_at = parent_accessed_at,
             .size_known = false,
             .executable = false,
             .hidden = false,
@@ -906,6 +1114,8 @@ static bool panel_load(Panel *panel, const char *requested_path)
                                      : (((int64_t)find_data.nFileSizeHigh << 32) |
                                         (int64_t)find_data.nFileSizeLow),
                 .modified_at = filetime_to_time_t(find_data.ftLastWriteTime),
+                .created_at = filetime_to_time_t(find_data.ftCreationTime),
+                .accessed_at = filetime_to_time_t(find_data.ftLastAccessTime),
                 .size_known = !is_directory,
                 .executable = name != NULL && !is_directory && file_is_executable(name, 0),
                 .hidden = hidden,
@@ -962,6 +1172,8 @@ static bool panel_load(Panel *panel, const char *requested_path)
             .kind = is_directory ? ENTRY_DIRECTORY : ENTRY_FILE,
             .size = is_directory ? 0 : (int64_t)metadata.st_size,
             .modified_at = metadata.st_mtime,
+            .created_at = metadata.st_ctime,
+            .accessed_at = metadata.st_atime,
             .size_known = !is_directory,
             .executable = !is_directory && file_is_executable(item->d_name, metadata.st_mode),
             .hidden = hidden,
@@ -978,7 +1190,7 @@ static bool panel_load(Panel *panel, const char *requested_path)
 
     closedir(directory);
 #endif
-    qsort(panel->entries, panel->entry_count, sizeof(*panel->entries), compare_entries);
+    panel_apply_sort(panel);
 
     panel->selected = 0;
     const char *restore_name = selected_name;
@@ -1054,7 +1266,8 @@ static bool panel_reload_zip(Panel *panel)
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
     char *selected_name = NULL;
-    if (panel->entry_count > 0 && panel->selected < panel->entry_count) {
+    if (panel->entry_count > 0 && panel->selected < panel->entry_count &&
+        strcmp(panel->path, panel->zip_path) == 0) {
         selected_name = duplicate_string(panel->entries[panel->selected].name);
     }
 
@@ -1066,6 +1279,8 @@ static bool panel_reload_zip(Panel *panel)
         .kind = ENTRY_PARENT,
         .size = 0,
         .modified_at = 0,
+        .created_at = 0,
+        .accessed_at = 0,
         .size_known = false,
         .executable = false,
         .hidden = false,
@@ -1086,6 +1301,8 @@ static bool panel_reload_zip(Panel *panel)
             .kind = zip_entry->is_directory ? ENTRY_DIRECTORY : ENTRY_FILE,
             .size = zip_entry->is_directory ? 0 : (int64_t)zip_entry->size,
             .modified_at = zip_entry->modified_at,
+            .created_at = zip_entry->modified_at,
+            .accessed_at = zip_entry->modified_at,
             .size_known = !zip_entry->is_directory,
             .executable = false,
             .hidden = false,
@@ -1100,7 +1317,7 @@ static bool panel_reload_zip(Panel *panel)
     }
 
     zip_listing_free(&listing);
-    qsort(panel->entries, panel->entry_count, sizeof(*panel->entries), compare_entries);
+    panel_apply_sort(panel);
 
     panel->selected = 0;
     const char *restore_name = selected_name;
@@ -1119,14 +1336,12 @@ static bool panel_enter_zip(Panel *panel, const char *zip_file_path)
 {
     char canonical_path[PATH_MAX];
     if (!canonicalize_path(zip_file_path, canonical_path, sizeof(canonical_path))) {
-        panel_set_status(panel, "Cannot open zip: %s", strerror(errno));
         return false;
     }
 
     panel_remember_cursor(panel);
     snprintf(panel->zip_path, sizeof(panel->zip_path), "%s", canonical_path);
     panel->zip_prefix[0] = '\0';
-    panel_clear_entries(panel);
 
     if (!panel_reload_zip(panel)) {
         panel_clear_zip(panel);
@@ -1390,7 +1605,7 @@ static void draw_panel_header(Screen *screen,
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
 
-    int title_limit = width - 4;
+    int title_limit = width - 5;
     int title_width = utf8_width(location) + 2;
     if (title_width > title_limit) {
         title_width = title_limit;
@@ -1402,17 +1617,16 @@ static void draw_panel_header(Screen *screen,
     screen_draw_text(screen, title_x + 1, y, location, title_width - 2, title_style);
     screen_put_codepoint(screen, title_x + title_width - 1, y, ' ', title_style);
 
+    screen_put_codepoint(screen,
+                         x + width - 2,
+                         y,
+                         (uint32_t)(unsigned char)panel_sort_letter(panel),
+                         STYLE_HEADER);
+
     screen_put_codepoint(screen, x, y + 1, U'│', STYLE_BORDER);
     for (int panel_column = 0; panel_column < column_count; ++panel_column) {
         int cell_start = x + panel_cell_start(panel_column, width, column_count);
         int cell_width = panel_cell_width(panel_column, width, column_count);
-
-        screen_fit_text(screen,
-                        cell_start,
-                        y + 1,
-                        panel_column == 0 ? "W" : "",
-                        cell_width,
-                        STYLE_HEADER);
 
         int name_width = 4;
         int name_x = cell_start + (cell_width - name_width) / 2;
@@ -1825,6 +2039,54 @@ static void draw_change_drive_dialog(Screen *screen, const App *app, int columns
                     STYLE_DIALOG);
 }
 
+static void draw_fast_find_dialog(Screen *screen,
+                                  const App *app,
+                                  int columns,
+                                  int rows,
+                                  int *cursor_x,
+                                  int *cursor_y,
+                                  bool *cursor_visible)
+{
+    if (columns < FAST_FIND_WIDTH || rows < FAST_FIND_HEIGHT + 2) {
+        return;
+    }
+
+    int left_width = columns / 2;
+    int panel_x = app->active_panel == 0 ? 0 : left_width;
+    int x = panel_x + 9;
+    if (x + FAST_FIND_WIDTH > columns) {
+        x = columns - FAST_FIND_WIDTH;
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    int y = rows > 4 ? rows - 4 : 0;
+
+    draw_dialog_frame(screen, x, y, FAST_FIND_WIDTH, FAST_FIND_HEIGHT, "Search");
+
+    int field_x = x + 2;
+    int field_y = y + 1;
+    screen_fill_rect(screen, field_x, field_y, FAST_FIND_FIELD_WIDTH, 1, ' ', STYLE_DIALOG_FIELD);
+
+    const char *text = app->dialog.text;
+    int text_width = utf8_width(text);
+    const char *visible = text;
+    if (text_width >= FAST_FIND_FIELD_WIDTH) {
+        visible = utf8_skip_columns(visible, text_width - FAST_FIND_FIELD_WIDTH + 1);
+    }
+    int drawn = screen_draw_text(screen,
+                                 field_x,
+                                 field_y,
+                                 visible,
+                                 FAST_FIND_FIELD_WIDTH,
+                                 STYLE_DIALOG_FIELD);
+    if (drawn < FAST_FIND_FIELD_WIDTH) {
+        *cursor_x = field_x + drawn;
+        *cursor_y = field_y;
+        *cursor_visible = true;
+    }
+}
+
 static void draw_dialog(Screen *screen,
                         const App *app,
                         int columns,
@@ -1835,6 +2097,10 @@ static void draw_dialog(Screen *screen,
 {
     if (app->dialog.kind == DIALOG_CHANGE_DRIVE) {
         draw_change_drive_dialog(screen, app, columns, rows);
+        return;
+    }
+    if (app->dialog.kind == DIALOG_FAST_FIND) {
+        draw_fast_find_dialog(screen, app, columns, rows, cursor_x, cursor_y, cursor_visible);
         return;
     }
 
@@ -2110,14 +2376,18 @@ static void activate_selection(App *app, Panel *panel)
 
     if (entry->kind == ENTRY_PARENT || entry->kind == ENTRY_DIRECTORY) {
         panel_open_directory(panel, entry->name);
-    } else if (name_has_extension(entry->name, ".zip")) {
-        char zip_path[PATH_MAX];
-        if (panel_join_name(panel, entry->name, zip_path, sizeof(zip_path))) {
-            panel_enter_zip(panel, zip_path);
-        }
-    } else {
-        launch_selected_file(app, panel, entry);
+        return;
     }
+
+    if (file_is_archive(entry->name)) {
+        char archive_path[PATH_MAX];
+        if (panel_join_name(panel, entry->name, archive_path, sizeof(archive_path)) &&
+            panel_enter_zip(panel, archive_path)) {
+            return;
+        }
+    }
+
+    launch_selected_file(app, panel, entry);
 }
 
 static void go_to_parent(Panel *panel)
@@ -3014,10 +3284,47 @@ static void handle_change_drive_key(App *app, Input input)
     }
 }
 
+static void handle_panel_key(App *app, Input input);
+
+static void handle_fast_find_key(App *app, Input input)
+{
+    Panel *panel = &app->panels[app->active_panel];
+
+    if (input.key == KEY_ESCAPE || input.key == KEY_F10) {
+        dialog_close(app);
+        return;
+    }
+
+    if (input.key == KEY_ENTER && input.ctrl) {
+        panel_fast_find(panel, app->dialog.text, true);
+        return;
+    }
+
+    if (input.key == KEY_BACKSPACE) {
+        text_erase_last(app->dialog.text);
+        if (app->dialog.text[0] != '\0') {
+            panel_fast_find(panel, app->dialog.text, false);
+        }
+        return;
+    }
+
+    if (input.key == KEY_CHAR) {
+        fast_find_append_char(app, input.character);
+        return;
+    }
+
+    dialog_close(app);
+    handle_panel_key(app, input);
+}
+
 static void handle_dialog_key(App *app, Input input)
 {
     if (app->dialog.kind == DIALOG_CHANGE_DRIVE) {
         handle_change_drive_key(app, input);
+        return;
+    }
+    if (app->dialog.kind == DIALOG_FAST_FIND) {
+        handle_fast_find_key(app, input);
         return;
     }
 
@@ -3070,13 +3377,8 @@ static void handle_dialog_key(App *app, Input input)
     }
 }
 
-static void handle_key(App *app, Input input)
+static void handle_panel_key(App *app, Input input)
 {
-    if (app->dialog.kind != DIALOG_NONE) {
-        handle_dialog_key(app, input);
-        return;
-    }
-
     Panel *active = &app->panels[app->active_panel];
 
     int columns;
@@ -3119,6 +3421,11 @@ static void handle_key(App *app, Input input)
             break;
 
         case KEY_CHAR:
+            if (input.alt) {
+                dialog_open(app, DIALOG_FAST_FIND);
+                fast_find_append_char(app, input.character);
+                break;
+            }
             if (app->command[0] == '\0' &&
                 (input.character == 'h' || input.character == 'H')) {
                 toggle_show_hidden(active);
@@ -3137,6 +3444,16 @@ static void handle_key(App *app, Input input)
 
         case KEY_F3:
             view_selected_file(app, active);
+            break;
+
+        case KEY_CTRL_F3:
+        case KEY_CTRL_F4:
+        case KEY_CTRL_F5:
+        case KEY_CTRL_F6:
+        case KEY_CTRL_F7:
+        case KEY_CTRL_F8:
+        case KEY_CTRL_F9:
+            panel_set_sort_mode(active, sort_mode_for_key(input.key));
             break;
 
         case KEY_F7:
@@ -3169,6 +3486,15 @@ static void handle_key(App *app, Input input)
         case KEY_NONE:
             break;
     }
+}
+
+static void handle_key(App *app, Input input)
+{
+    if (app->dialog.kind != DIALOG_NONE) {
+        handle_dialog_key(app, input);
+        return;
+    }
+    handle_panel_key(app, input);
 }
 
 static bool get_current_directory(char *output, size_t capacity)

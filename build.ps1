@@ -1,6 +1,6 @@
 param(
-    [ValidateSet('Debug', 'Release')]
-    [string]$Config = 'Debug',
+    [ValidateSet('Debug', 'Release', 'MinSizeRel')]
+    [string]$Config = 'MinSizeRel',
     [switch]$Test
 )
 
