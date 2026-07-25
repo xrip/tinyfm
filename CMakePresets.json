@@ -1,0 +1,42 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "zig-windows",
+      "displayName": "Zig Windows (x86_64-windows-gnu)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x86_64-windows-gnu-minsizerel",
+      "toolchainFile": "${sourceDir}/cmake/zig.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "TINYFM_ZIG_TARGET": "x86_64-windows-gnu"
+      }
+    },
+    {
+      "name": "zig-linux",
+      "displayName": "Zig Linux (x86_64-linux-gnu)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x86_64-linux-gnu-minsizerel",
+      "toolchainFile": "${sourceDir}/cmake/zig.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "TINYFM_ZIG_TARGET": "x86_64-linux-gnu"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "zig-windows",
+      "configurePreset": "zig-windows"
+    },
+    {
+      "name": "zig-linux",
+      "configurePreset": "zig-linux"
+    }
+  ]
+}

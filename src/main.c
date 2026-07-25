@@ -1629,8 +1629,8 @@ static void draw_panel_header(Screen *screen,
     screen_put_codepoint(screen, title_x + title_width - 1, y, ' ', title_style);
 
     screen_put_codepoint(screen,
-                         x + width - 2,
-                         y,
+                         x + 2,
+                         y + 1,
                          (uint32_t)(unsigned char)panel_sort_letter(panel),
                          STYLE_HEADER);
 

@@ -19,11 +19,18 @@ The UI is an in-memory cell grid. Only changed cells are flushed:
 
 ## Build
 
-Needs [Zig](https://ziglang.org/) on `PATH`, CMake ≥ 3.20, and Ninja (or Make).
+Needs CMake ≥ 3.20, Ninja (or Make), and either:
 
-Toolchain: `cmake/zig.cmake` with `-DTINYFM_ZIG_TARGET=<triple>`.
+- **CLion / MinGW GCC** — open the project and build (host compiler), or
+- **[Zig](https://ziglang.org/)** on `PATH` — use `cmake/zig.cmake` (see below / `CMakePresets.json`)
 
-### Windows
+### CLion
+
+Use the default MinGW toolchain profile (`cmake-build-minsizerel`). No Zig required.
+
+For Zig profiles: **Settings → Build → CMake** and enable preset `zig-windows` or `zig-linux` (from `CMakePresets.json`). Zig must be on `PATH`.
+
+### Windows (Zig)
 
 ```powershell
 cmake -S . -B build/x86_64-windows-gnu-minsizerel -G Ninja `
@@ -43,7 +50,7 @@ cmake -S . -B build/x86_64-linux-gnu-minsizerel -G Ninja `
 cmake --build build/x86_64-linux-gnu-minsizerel
 ```
 
-### Linux
+### Linux (Zig)
 
 ```sh
 chmod +x cmake/zig-cc cmake/zig-ar cmake/zig-ranlib
