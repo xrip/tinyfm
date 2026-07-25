@@ -79,6 +79,7 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | Tab | Switch panel |
 | Enter | Open dir / enter ZIP / launch file |
 | Backspace | Parent directory (or edit command line) |
+| Esc | Clear command line |
 | F3 | View file (on a folder: calculate size) |
 | F2 | Viewer: wrap on/off |
 | F7 / F8 | Make folder / delete |

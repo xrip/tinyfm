@@ -1629,7 +1629,7 @@ static void draw_panel_header(Screen *screen,
     screen_put_codepoint(screen, title_x + title_width - 1, y, ' ', title_style);
 
     screen_put_codepoint(screen,
-                         x + 2,
+                         x + 1,
                          y + 1,
                          (uint32_t)(unsigned char)panel_sort_letter(panel),
                          STYLE_HEADER);
@@ -3504,6 +3504,9 @@ static void handle_panel_key(App *app, Input input)
             break;
 
         case KEY_ESCAPE:
+            app->command[0] = '\0';
+            break;
+
         case KEY_F2:
         case KEY_NONE:
             break;
