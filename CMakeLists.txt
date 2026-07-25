@@ -9,8 +9,8 @@ add_executable(tinyfm
 
 target_include_directories(tinyfm PRIVATE src)
 
-if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
-    message(FATAL_ERROR "tinyfm targets GCC with GNU C23 extensions")
+if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "tinyfm expects Zig's Clang C frontend")
 endif()
 
 target_compile_options(tinyfm PRIVATE
@@ -24,12 +24,12 @@ target_compile_options(tinyfm PRIVATE
 )
 
 # Size-focused Release / MinSizeRel (Debug keeps -g from the toolchain defaults).
+# Zig 0.17-dev: -flto fails linking on Windows targets.
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
     target_compile_options(tinyfm PRIVATE
         -Oz
         -ffunction-sections
         -fdata-sections
-        -flto
         -fno-asynchronous-unwind-tables
         -fno-unwind-tables
         -fno-ident
@@ -37,11 +37,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel"
     )
     target_link_options(tinyfm PRIVATE
         -s
-        -flto
         -Wl,--gc-sections
-        -Wl,--build-id=none
-        -Wl,-O1
     )
+    if(NOT WIN32)
+        target_compile_options(tinyfm PRIVATE -flto)
+        target_link_options(tinyfm PRIVATE -flto -Wl,--build-id=none)
+    endif()
 endif()
 
 if(WIN32)

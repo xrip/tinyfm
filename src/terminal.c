@@ -901,6 +901,19 @@ static int read_byte(void)
     return count == 1 ? value : -1;
 }
 
+static bool map_cursor_letter(int letter, Input *input)
+{
+    switch (letter) {
+        case 'A': input->key = KEY_UP; return true;
+        case 'B': input->key = KEY_DOWN; return true;
+        case 'C': input->key = KEY_RIGHT; return true;
+        case 'D': input->key = KEY_LEFT; return true;
+        case 'F': input->key = KEY_END; return true;
+        case 'H': input->key = KEY_HOME; return true;
+        default: return false;
+    }
+}
+
 static void read_escape_sequence(Input *input)
 {
     if (!byte_available(20)) {
@@ -925,17 +938,21 @@ static void read_escape_sequence(Input *input)
     }
 
     int third = read_byte();
-    switch (third) {
-        case 'A': input->key = KEY_UP; return;
-        case 'B': input->key = KEY_DOWN; return;
-        case 'C': input->key = KEY_RIGHT; return;
-        case 'D': input->key = KEY_LEFT; return;
-        case 'F': input->key = KEY_END; return;
-        case 'H': input->key = KEY_HOME; return;
-        default: break;
+
+    /* ESC O x (SS3): arrows, and F2/F3 on many Linux/WSL terminals. */
+    if (second == 'O') {
+        if (map_cursor_letter(third, input)) {
+            return;
+        }
+        if (third == 'Q') {
+            input->key = KEY_F2;
+        } else if (third == 'R') {
+            input->key = KEY_F3;
+        }
+        return;
     }
 
-    if (third < '0' || third > '9') {
+    if (map_cursor_letter(third, input) || third < '0' || third > '9') {
         return;
     }
 
@@ -1017,15 +1034,7 @@ static void read_escape_sequence(Input *input)
                     return;
                 }
             }
-            switch (value) {
-                case 'A': input->key = KEY_UP; return;
-                case 'B': input->key = KEY_DOWN; return;
-                case 'C': input->key = KEY_RIGHT; return;
-                case 'D': input->key = KEY_LEFT; return;
-                case 'H': input->key = KEY_HOME; return;
-                case 'F': input->key = KEY_END; return;
-                default: return;
-            }
+            map_cursor_letter(value, input);
         }
 
         return;

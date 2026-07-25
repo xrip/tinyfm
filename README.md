@@ -9,33 +9,24 @@ new grid with the previous one and writes only changed rows/ranges:
 - Linux/POSIX: ANSI cursor positioning with changed-range output, never a full
   `ESC[2J` redraw on each key press.
 
-File enumeration and metadata use POSIX-style `opendir`, `readdir`, `stat`, and
-path functions available with GCC on Linux and MinGW-w64.
-
-## Implemented
-
-- two independent panels;
-- directory navigation;
-- `Tab` switches the active panel;
-- `Enter` opens a directory or launches a file;
-- `Backspace` goes to the parent directory;
-- arrows, `Home`, `End`, `Page Up`, `Page Down` move the selection;
-- `R` refreshes the active panel;
-- `F10`, `Q`, or `Ctrl+C` exits.
-
-Viewing, editing, copying, moving, and menus are intentionally not implemented.
-
 ## Build
 
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+Needs [Zig](https://ziglang.org/), CMake ≥ 3.20, and Ninja (or Make).
+
+```powershell
+.\build.ps1                         # → build\x86_64-windows-gnu-minsizerel\tinyfm.exe
+.\build.ps1 -Target Linux           # → build\x86_64-linux-gnu-minsizerel\tinyfm
 ```
 
-Windows requires GCC/MinGW-w64. Linux requires GCC.
+```sh
+./build.sh                          # → build/x86_64-linux-gnu-minsizerel/tinyfm
+./build.sh MinSizeRel Windows       # → build/x86_64-windows-gnu-minsizerel/tinyfm.exe
+```
+
+Toolchain: `cmake/zig.cmake` (`-DTINYFM_ZIG_TARGET=<triple>`).
 
 ## Run
 
 ```sh
-./build/tinyfm [left-directory] [right-directory]
+./tinyfm [left-directory] [right-directory]
 ```

@@ -1,31 +1,22 @@
 param(
     [ValidateSet('Debug', 'Release', 'MinSizeRel')]
     [string]$Config = 'MinSizeRel',
-    [switch]$Test
+    [ValidateSet('Windows', 'Linux')]
+    [string]$Target = 'Windows'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$BuildDir = Join-Path $RepoRoot ("build/" + $Config.ToLowerInvariant())
+$Triple = @{
+    Windows = 'x86_64-windows-gnu'
+    Linux   = 'x86_64-linux-gnu'
+}[$Target]
+$BuildDir = Join-Path $RepoRoot ("build/$Triple-" + $Config.ToLowerInvariant())
 
-$GccExe = $env:CC
-if (-not $GccExe) {
-    $GccCmd = Get-Command gcc -ErrorAction SilentlyContinue
-    if ($GccCmd) {
-        $GccExe = $GccCmd.Source
-    } else {
-        $GccExe = Join-Path $env:LOCALAPPDATA 'Programs\CLion\bin\mingw\bin\gcc.exe'
-        if (-not (Test-Path $GccExe)) {
-            throw 'GCC not found. Put gcc in PATH or set CC.'
-        }
-    }
-}
-
-$GccDir = Split-Path -Parent $GccExe
-if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $GccDir) {
-    $env:PATH = "$GccDir$([IO.Path]::PathSeparator)$env:PATH"
+if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
+    throw 'Zig not found on PATH (https://ziglang.org/).'
 }
 
 $NinjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
@@ -33,28 +24,23 @@ $NinjaExe = if ($NinjaCmd) { $NinjaCmd.Source } else {
     Join-Path $env:LOCALAPPDATA 'Programs\CLion\bin\ninja\win\x64\ninja.exe'
 }
 if (-not (Test-Path $NinjaExe)) {
-    throw 'Ninja not found. Put ninja in PATH.'
+    throw 'Ninja not found on PATH.'
 }
 
 $ConfigureArgs = @(
     '-S', $RepoRoot,
     '-B', $BuildDir,
     '-G', 'Ninja',
-    "-DCMAKE_C_COMPILER=$GccExe",
+    '--toolchain', (Join-Path $RepoRoot 'cmake\zig.cmake'),
+    "-DTINYFM_ZIG_TARGET=$Triple",
     "-DCMAKE_MAKE_PROGRAM=$NinjaExe",
-    "-DCMAKE_BUILD_TYPE=$Config",
-    '-DBUILD_TESTING=ON'
+    "-DCMAKE_BUILD_TYPE=$Config"
 )
-
 & cmake @ConfigureArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & cmake --build $BuildDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-if ($Test) {
-    & ctest --test-dir $BuildDir --output-on-failure
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-
-Write-Host "Built $Config in $BuildDir"
+$Binary = Join-Path $BuildDir $(if ($Target -eq 'Linux') { 'tinyfm' } else { 'tinyfm.exe' })
+Write-Host "Built $Binary"

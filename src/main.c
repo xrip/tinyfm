@@ -573,18 +573,6 @@ static bool name_has_any_extension(const char *name, const char *const *extensio
     return false;
 }
 
-static bool file_is_executable(const char *name, mode_t mode)
-{
-#ifdef _WIN32
-    (void)mode;
-    static const char *const extensions[] = {".exe", ".com", ".bat", ".cmd", NULL};
-    return name_has_any_extension(name, extensions);
-#else
-    (void)name;
-    return (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
-#endif
-}
-
 /* FAR <arc> / common archives (FarEng.hlf + usual extras). */
 static bool file_is_archive(const char *name)
 {
@@ -594,6 +582,38 @@ static bool file_is_archive(const char *name)
         ".apk", ".whl", NULL
     };
     return name_has_any_extension(name, extensions);
+}
+
+/* FAR <temp>. */
+static bool file_is_temporary(const char *name)
+{
+    static const char *const extensions[] = {".tmp", ".temp", ".bak", ".old", NULL};
+    size_t length = strlen(name);
+    return name_has_any_extension(name, extensions) ||
+           (length > 0 && name[length - 1] == '~');
+}
+
+static bool file_is_executable(const char *name, mode_t mode)
+{
+#ifdef _WIN32
+    (void)mode;
+    static const char *const extensions[] = {".exe", ".com", ".bat", ".cmd", NULL};
+    return name_has_any_extension(name, extensions);
+#else
+    /* +x alone is not enough: WSL/NTFS often sets it on every file. */
+    if ((mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) {
+        return false;
+    }
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL || dot == name) {
+        return true;
+    }
+    static const char *const extensions[] = {
+        ".sh", ".bash", ".run", ".out", ".bin", ".py", ".pl", ".rb",
+        ".exe", ".com", ".bat", ".cmd", NULL
+    };
+    return name_has_any_extension(name, extensions);
+#endif
 }
 
 static bool panel_in_zip(const Panel *panel)
@@ -646,15 +666,6 @@ static const char *path_base_name(const char *path)
         last = backslash;
     }
     return last == NULL ? path : last + 1;
-}
-
-/* FAR <temp>. */
-static bool file_is_temporary(const char *name)
-{
-    static const char *const extensions[] = {".tmp", ".temp", ".bak", ".old", NULL};
-    size_t length = strlen(name);
-    return name_has_any_extension(name, extensions) ||
-           (length > 0 && name[length - 1] == '~');
 }
 
 static void panel_clear_entries(Panel *panel)
@@ -1504,21 +1515,20 @@ static void format_time(time_t value, char *output, size_t capacity)
 
 static Style entry_style(const FileEntry *entry)
 {
-    /* FAR Default Highlighting order: attrs, then <exec>, <arc>, <temp>. */
     if (entry->kind == ENTRY_PARENT || entry->kind == ENTRY_DIRECTORY) {
         return STYLE_DIRECTORY;
     }
     if (entry->hidden || entry->system_file) {
         return STYLE_HIDDEN;
     }
-    if (entry->executable) {
-        return STYLE_EXECUTABLE;
-    }
     if (file_is_archive(entry->name)) {
         return STYLE_ARCHIVE;
     }
     if (file_is_temporary(entry->name)) {
         return STYLE_TEMPORARY;
+    }
+    if (entry->executable) {
+        return STYLE_EXECUTABLE;
     }
     return STYLE_FILE;
 }
@@ -1571,8 +1581,9 @@ static void draw_border_line(Screen *screen,
                              int width,
                              int column_count,
                              uint32_t left,
-                             uint32_t middle,
-                             uint32_t right)
+                             uint32_t join,
+                             uint32_t right,
+                             uint32_t horizontal)
 {
     int base_width;
     int remainder;
@@ -1582,12 +1593,12 @@ static void draw_border_line(Screen *screen,
     screen_put_codepoint(screen, cursor++, row, left, STYLE_BORDER);
     for (int cell_index = 0; cell_index < column_count; ++cell_index) {
         int cell_width = base_width + (cell_index < remainder ? 1 : 0);
-        screen_repeat(screen, cursor, row, cell_width, U'─', STYLE_BORDER);
+        screen_repeat(screen, cursor, row, cell_width, horizontal, STYLE_BORDER);
         cursor += cell_width;
         screen_put_codepoint(screen,
                              cursor++,
                              row,
-                             cell_index + 1 < column_count ? middle : right,
+                             cell_index + 1 < column_count ? join : right,
                              STYLE_BORDER);
     }
 }
@@ -1600,7 +1611,7 @@ static void draw_panel_header(Screen *screen,
                               int column_count,
                               bool active)
 {
-    draw_border_line(screen, y, x, width, column_count, U'┌', U'┬', U'┐');
+    draw_border_line(screen, y, x, width, column_count, U'╔', U'╤', U'╗', U'═');
 
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
@@ -1623,10 +1634,11 @@ static void draw_panel_header(Screen *screen,
                          (uint32_t)(unsigned char)panel_sort_letter(panel),
                          STYLE_HEADER);
 
-    screen_put_codepoint(screen, x, y + 1, U'│', STYLE_BORDER);
+    screen_put_codepoint(screen, x, y + 1, U'║', STYLE_BORDER);
     for (int panel_column = 0; panel_column < column_count; ++panel_column) {
         int cell_start = x + panel_cell_start(panel_column, width, column_count);
         int cell_width = panel_cell_width(panel_column, width, column_count);
+        bool last_column = panel_column + 1 >= column_count;
 
         int name_width = 4;
         int name_x = cell_start + (cell_width - name_width) / 2;
@@ -1634,7 +1646,7 @@ static void draw_panel_header(Screen *screen,
         screen_put_codepoint(screen,
                              cell_start + cell_width,
                              y + 1,
-                             U'│',
+                             last_column ? U'║' : U'│',
                              STYLE_BORDER);
     }
 }
@@ -1654,7 +1666,7 @@ static void draw_panel_entries(Screen *screen,
 
     for (int row = 0; row < visible_rows; ++row) {
         int screen_row = y + 2 + row;
-        screen_put_codepoint(screen, x, screen_row, U'│', STYLE_BORDER);
+        screen_put_codepoint(screen, x, screen_row, U'║', STYLE_BORDER);
 
         for (int panel_column = 0; panel_column < column_count; ++panel_column) {
             int cell_start = x + panel_cell_start(panel_column, width, column_count);
@@ -1682,10 +1694,11 @@ static void draw_panel_entries(Screen *screen,
                                  STYLE_PANEL);
             }
 
+            bool last_column = panel_column + 1 >= column_count;
             screen_put_codepoint(screen,
                                  cell_start + cell_width,
                                  screen_row,
-                                 U'│',
+                                 last_column ? U'║' : U'│',
                                  STYLE_BORDER);
         }
     }
@@ -1703,7 +1716,7 @@ static void format_selected_metadata(const FileEntry *entry,
     char modified[32] = "";
     format_time(entry->modified_at, modified, sizeof(modified));
 
-    const char *separator = modified[0] == '\0' ? "" : "  ";
+    const char *separator = modified[0] == '\0' ? "" : " ";
     if (entry->size_known) {
         snprintf(output,
                  capacity,
@@ -1712,9 +1725,9 @@ static void format_selected_metadata(const FileEntry *entry,
                  separator,
                  modified);
     } else if (entry->kind == ENTRY_DIRECTORY) {
-        snprintf(output, capacity, "Folder%s%s", separator, modified);
+        snprintf(output, capacity, "<DIR>%s%s", separator, modified);
     } else {
-        snprintf(output, capacity, "Up%s%s", separator, modified);
+        snprintf(output, capacity, "<UP>%s%s", separator, modified);
     }
 }
 
@@ -1729,7 +1742,7 @@ static void format_panel_summary(const Panel *panel, char *output, size_t capaci
     format_compact_size(panel->total_file_size, total_size, sizeof(total_size));
     snprintf(output,
              capacity,
-             "Bytes: %s, files: %zu, folders: %zu",
+             "%s (%zu files %zu folders)",
              total_size,
              panel->file_count,
              panel->directory_count);
@@ -1745,8 +1758,17 @@ static void draw_panel_footer(Screen *screen,
     int separator_row = y + panel_height - 3;
     int info_row = y + panel_height - 2;
     int bottom_row = y + panel_height - 1;
+    int column_count = panel_column_count(width);
 
-    draw_border_line(screen, separator_row, x, width, 1, U'├', U'─', U'┤');
+    draw_border_line(screen,
+                     separator_row,
+                     x,
+                     width,
+                     column_count,
+                     U'╟',
+                     U'┴',
+                     U'╢',
+                     U'─');
 
     const FileEntry *selected = panel->selected < panel->entry_count
                               ? &panel->entries[panel->selected]
@@ -1767,7 +1789,7 @@ static void draw_panel_footer(Screen *screen,
         --name_limit;
     }
 
-    screen_put_codepoint(screen, x, info_row, U'│', STYLE_BORDER);
+    screen_put_codepoint(screen, x, info_row, U'║', STYLE_BORDER);
     screen_fill_rect(screen, x + 1, info_row, inner_width, 1, ' ', STYLE_PANEL);
     screen_draw_text(screen, x + 1, info_row, selected_name, name_limit, STYLE_PANEL);
     screen_draw_text(screen,
@@ -1776,9 +1798,9 @@ static void draw_panel_footer(Screen *screen,
                      metadata,
                      metadata_width,
                      STYLE_PANEL);
-    screen_put_codepoint(screen, x + width - 1, info_row, U'│', STYLE_BORDER);
+    screen_put_codepoint(screen, x + width - 1, info_row, U'║', STYLE_BORDER);
 
-    draw_border_line(screen, bottom_row, x, width, 1, U'└', U'─', U'┘');
+    draw_border_line(screen, bottom_row, x, width, 1, U'╚', U'═', U'╝', U'═');
 
     char summary[STATUS_CAPACITY];
     format_panel_summary(panel, summary, sizeof(summary));
