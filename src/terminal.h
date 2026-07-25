@@ -1,0 +1,119 @@
+#ifndef TINYFM_TERMINAL_H
+#define TINYFM_TERMINAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef _WIN32
+#include <termios.h>
+#endif
+
+typedef enum {
+    KEY_NONE,
+    KEY_UP,
+    KEY_DOWN,
+    KEY_LEFT,
+    KEY_RIGHT,
+    KEY_HOME,
+    KEY_END,
+    KEY_PAGE_UP,
+    KEY_PAGE_DOWN,
+    KEY_ENTER,
+    KEY_BACKSPACE,
+    KEY_TAB,
+    KEY_ESCAPE,
+    KEY_F2,
+    KEY_F3,
+    KEY_F7,
+    KEY_F8,
+    KEY_F10,
+    KEY_ALT_F1,
+    KEY_ALT_F2,
+    KEY_QUIT,
+    KEY_REFRESH,
+    KEY_TOGGLE_USER_SCREEN,
+    KEY_CHAR
+} Key;
+
+typedef struct {
+    Key key;
+    char character;
+} Input;
+
+typedef enum {
+    COLOR_BLACK,
+    COLOR_BLUE,
+    COLOR_GREEN,
+    COLOR_CYAN,
+    COLOR_RED,
+    COLOR_MAGENTA,
+    COLOR_YELLOW,
+    COLOR_LIGHT_GRAY,
+    COLOR_DARK_GRAY,
+    COLOR_LIGHT_BLUE,
+    COLOR_LIGHT_GREEN,
+    COLOR_LIGHT_CYAN,
+    COLOR_LIGHT_RED,
+    COLOR_LIGHT_MAGENTA,
+    COLOR_BRIGHT_YELLOW,
+    COLOR_WHITE
+} Color;
+
+enum {
+    CELL_WIDE_CONTINUATION = UINT32_MAX
+};
+
+typedef struct {
+    uint32_t codepoint;
+    uint8_t foreground;
+    uint8_t background;
+} Cell;
+
+typedef struct {
+    Cell *cells;
+    int width;
+    int height;
+} Screen;
+
+typedef struct Terminal Terminal;
+
+struct Terminal {
+#ifdef _WIN32
+    void *input_handle;
+    void *original_output_handle;
+    void *ui_output_handle;
+    unsigned long original_input_mode;
+#else
+    struct termios original_termios;
+#endif
+    Cell *previous_cells;
+    int previous_width;
+    int previous_height;
+    int cursor_x;
+    int cursor_y;
+    bool cursor_visible;
+    bool previous_valid;
+    bool initialized;
+    bool ui_active;
+};
+
+bool screen_resize(Screen *screen, int width, int height);
+void screen_destroy(Screen *screen);
+void screen_fill(Screen *screen, Cell cell);
+Cell *screen_cell(Screen *screen, int x, int y);
+const Cell *screen_const_cell(const Screen *screen, int x, int y);
+
+bool terminal_initialize(Terminal *terminal);
+void terminal_shutdown(Terminal *terminal);
+bool terminal_enter_ui(Terminal *terminal);
+void terminal_leave_ui(Terminal *terminal);
+void terminal_enable_raw_input(Terminal *terminal);
+void terminal_get_size(const Terminal *terminal, int *columns, int *rows); /* NULL args ok */
+void terminal_invalidate(Terminal *terminal);
+void terminal_set_cursor(Terminal *terminal, int x, int y, bool visible);
+bool terminal_present(Terminal *terminal, const Screen *screen);
+/* timeout_ms < 0 blocks; >= 0 returns KEY_NONE on timeout. */
+Input terminal_read_input(int timeout_ms);
+
+#endif
