@@ -69,7 +69,7 @@ function(tinyfm_apply_core_settings target)
         target_compile_definitions(${target} PRIVATE TINYFM_SHELL_SUPPORT=0)
     endif()
     target_compile_options(${target} PRIVATE
-        -std=gnu23
+        -std=gnu2x
         -Wall
         -Wextra
         -Wpedantic
@@ -84,7 +84,7 @@ tinyfm_apply_core_settings(tinyfm)
 
 # CLion/MinGW → GNU; Zig toolchain → Clang.
 if(NOT CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
-    message(FATAL_ERROR "tinyfm needs GCC or Zig/Clang with -std=gnu23")
+    message(FATAL_ERROR "tinyfm needs GCC or Zig/Clang with -std=gnu2x")
 endif()
 
 # Size-focused Release / MinSizeRel (Debug keeps -g from the toolchain defaults).
@@ -154,7 +154,7 @@ if(TINYFM_BUILD_TESTS)
             TINYFM_EMBEDDED_PROFILE=$<BOOL:${TINYFM_EMBEDDED_PROFILE}>
         )
         target_compile_options(zip_test PRIVATE
-            -std=gnu23
+            -std=gnu2x
             -Wall
             -Wextra
             -Wpedantic
