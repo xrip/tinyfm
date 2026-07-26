@@ -9,14 +9,15 @@
 Use CMake 3.20 or later, Ninja or Make, and MinGW GCC or Zig/Clang.
 
 ```powershell
-cmake -S . -B build/lowmem-minsizerel -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel
-cmake --build build/lowmem-minsizerel
+cmake -S . -B build/desktop-minsizerel -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel
+cmake --build build/desktop-minsizerel
+cmake -S . -B build/embedded-minsizerel -G Ninja -DTINYFM_PROFILE=embedded
 cmake --preset zig-windows
 cmake --build --preset zig-windows
-build\lowmem-minsizerel\tinyfm.exe [left-directory] [right-directory]
+build\desktop-minsizerel\tinyfm.exe [left-directory] [right-directory]
 ```
 
-The first two commands make an embedded host build. `desktop-windows` makes the full Windows build; `zig-windows` makes the embedded Windows check, and `zig-linux` makes the embedded Linux check. The last command starts the program. Set `TINYFM_PROFILE=desktop` for dynamic panels, full-screen output, ZIP, and shell support.
+The first two commands make the default desktop build. The third command configures embedded mode explicitly. `desktop-windows` makes the full Windows build; `zig-windows` and `zig-linux` make embedded checks. The last command starts the program.
 
 ## Coding Style & Naming Conventions
 

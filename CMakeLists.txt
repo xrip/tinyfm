@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(tinyfm LANGUAGES C)
 
-set(TINYFM_PROFILE "embedded" CACHE STRING "Build profile: embedded or desktop")
+set(TINYFM_PROFILE "desktop" CACHE STRING "Build profile: embedded or desktop")
 set_property(CACHE TINYFM_PROFILE PROPERTY STRINGS embedded desktop)
 if(TINYFM_PROFILE STREQUAL "embedded")
     set(TINYFM_EMBEDDED_PROFILE ON)

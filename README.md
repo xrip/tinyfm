@@ -46,18 +46,26 @@ Needs CMake ≥ 3.20, Ninja (or Make), and either:
 
 ### CLion
 
-Use the default MinGW toolchain profile (`cmake-build-minsizerel`). Set `TINYFM_PROFILE` to `embedded` or `desktop`. No Zig is required.
+Use the default MinGW toolchain profile (`cmake-build-minsizerel`) for desktop mode. Set `TINYFM_PROFILE=embedded` when the 32 KiB build is needed. No Zig is required.
 
 For Zig profiles: **Settings → Build → CMake** and enable preset `zig-windows` or `zig-linux` (from `CMakePresets.json`). Zig must be on `PATH`.
 
 ### Windows (host / MinGW)
 
 ```powershell
-cmake -S . -B build/lowmem-minsizerel -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel
-cmake --build build/lowmem-minsizerel
+cmake -S . -B build/desktop-minsizerel -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel
+cmake --build build/desktop-minsizerel
 ```
 
-Build the full desktop profile:
+Build the embedded profile explicitly:
+
+```powershell
+cmake -S . -B build/embedded-minsizerel -G Ninja `
+  -DCMAKE_BUILD_TYPE=MinSizeRel -DTINYFM_PROFILE=embedded
+cmake --build build/embedded-minsizerel
+```
+
+Build the desktop Zig preset:
 
 ```powershell
 cmake --preset desktop-windows
@@ -117,8 +125,8 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 ## Run
 
 ```sh
-./build/lowmem-minsizerel/tinyfm [left-directory] [right-directory]
-# Windows: build\lowmem-minsizerel\tinyfm.exe
+./build/desktop-minsizerel/tinyfm [left-directory] [right-directory]
+# Windows: build\desktop-minsizerel\tinyfm.exe
 ```
 
 ## Keys
