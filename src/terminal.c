@@ -1,6 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "terminal.h"
+#include "scratch.h"
+#include "tinyfm.h"
+
+#if TINYFM_DOS_FRAMEBUFFER
+#include "dosfb.h"
+#endif
 
 #include <errno.h>
 #include <stdio.h>
@@ -13,6 +19,14 @@ bool screen_resize(Screen *screen, int width, int height)
         return false;
     }
 
+#if TINYFM_DOS_FRAMEBUFFER
+    if (screen->framebuffer == NULL || width != TINYFM_COLUMNS || height != TINYFM_ROWS) {
+        return false;
+    }
+    screen->width = width;
+    screen->height = height;
+    return true;
+#else
     size_t cell_count = (size_t)width * (size_t)height;
     if (cell_count > SIZE_MAX / sizeof(*screen->cells)) {
         return false;
@@ -27,20 +41,95 @@ bool screen_resize(Screen *screen, int width, int height)
     screen->width = width;
     screen->height = height;
     return true;
+#endif
+}
+
+void screen_set_framebuffer(Screen *screen, uint8_t *framebuffer)
+{
+#if TINYFM_DOS_FRAMEBUFFER
+    screen->framebuffer = framebuffer;
+#else
+    (void)screen;
+    (void)framebuffer;
+#endif
 }
 
 void screen_destroy(Screen *screen)
 {
+#if !TINYFM_DOS_FRAMEBUFFER
     free(screen->cells);
+#endif
     memset(screen, 0, sizeof(*screen));
 }
 
-void screen_fill(Screen *screen, Cell cell)
+void screen_write(Screen *screen,
+                  int x,
+                  int y,
+                  uint32_t codepoint,
+                  uint8_t foreground,
+                  uint8_t background)
 {
+    if (x < 0 || y < 0 || x >= screen->width || y >= screen->height) {
+        return;
+    }
+
+#if TINYFM_DOS_FRAMEBUFFER
+    (void)screen;
+    if (codepoint == CELL_WIDE_CONTINUATION) {
+        dosfb_put(screen->framebuffer,
+                  x,
+                  y,
+                  (uint8_t)' ',
+                  dosfb_attribute(foreground, background));
+        return;
+    }
+    dosfb_put(screen->framebuffer,
+              x,
+              y,
+              dosfb_from_unicode(codepoint == 0 ? (uint32_t)' ' : codepoint),
+              dosfb_attribute(foreground, background));
+#else
+    screen->cells[(size_t)y * (size_t)screen->width + (size_t)x] = (Cell){
+        .codepoint = codepoint,
+        .foreground = foreground,
+        .background = background
+    };
+#endif
+}
+
+void screen_clear(Screen *screen, uint32_t codepoint, uint8_t foreground, uint8_t background)
+{
+#if TINYFM_DOS_FRAMEBUFFER
+    (void)screen;
+    dosfb_clear(screen->framebuffer, dosfb_attribute(foreground, background));
+    if (codepoint != (uint32_t)' ' && codepoint != 0) {
+        uint8_t character = dosfb_from_unicode(codepoint);
+        uint8_t attribute = dosfb_attribute(foreground, background);
+        dosfb_fill(screen->framebuffer,
+                   0,
+                   0,
+                   TINYFM_COLUMNS,
+                   TINYFM_ROWS,
+                   character,
+                   attribute);
+    }
+#else
+    Cell cell = {
+        .codepoint = codepoint,
+        .foreground = foreground,
+        .background = background
+    };
     size_t count = (size_t)screen->width * (size_t)screen->height;
     for (size_t index = 0; index < count; ++index) {
         screen->cells[index] = cell;
     }
+#endif
+}
+
+#if !TINYFM_DOS_FRAMEBUFFER
+void screen_fill(Screen *screen, Cell cell)
+{
+    screen_clear(screen, cell.codepoint, cell.foreground, cell.background);
 }
 
 Cell *screen_cell(Screen *screen, int x, int y)
@@ -81,18 +170,6 @@ static bool save_presented_screen(Terminal *terminal, const Screen *screen)
     terminal->previous_height = screen->height;
     terminal->previous_valid = true;
     return true;
-}
-
-void terminal_invalidate(Terminal *terminal)
-{
-    terminal->previous_valid = false;
-}
-
-void terminal_set_cursor(Terminal *terminal, int x, int y, bool visible)
-{
-    terminal->cursor_x = x;
-    terminal->cursor_y = y;
-    terminal->cursor_visible = visible;
 }
 
 static bool find_changed_run(const Terminal *terminal,
@@ -137,13 +214,29 @@ static bool find_changed_run(const Terminal *terminal,
     *last = right;
     return true;
 }
+#endif
+
+void terminal_invalidate(Terminal *terminal)
+{
+#if TINYFM_DOS_FRAMEBUFFER
+    (void)terminal;
+#else
+    terminal->previous_valid = false;
+#endif
+}
+
+void terminal_set_cursor(Terminal *terminal, int x, int y, bool visible)
+{
+    terminal->cursor_x = x;
+    terminal->cursor_y = y;
+    terminal->cursor_visible = visible;
+}
 
 #ifdef _WIN32
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-/* Percent of the character cell filled by the console cursor (bottom-up). */
 #define CONSOLE_CURSOR_SIZE 25
 
 static void apply_console_cursor(HANDLE handle, bool visible, SHORT x, SHORT y)
@@ -180,8 +273,13 @@ static HANDLE active_output_handle(const Terminal *terminal)
 
 static bool configure_ui_buffer(HANDLE buffer, const CONSOLE_SCREEN_BUFFER_INFO *source_info)
 {
+#if TINYFM_DOS_FRAMEBUFFER
+    SHORT window_width = TINYFM_COLUMNS;
+    SHORT window_height = TINYFM_ROWS;
+#else
     SHORT window_width = (SHORT)(source_info->srWindow.Right - source_info->srWindow.Left + 1);
     SHORT window_height = (SHORT)(source_info->srWindow.Bottom - source_info->srWindow.Top + 1);
+#endif
 
     COORD largest = GetLargestConsoleWindowSize(buffer);
     if (largest.X > 0 && window_width > largest.X) {
@@ -332,12 +430,20 @@ void terminal_shutdown(Terminal *terminal)
         CloseHandle(ui_output);
     }
 
+#if !TINYFM_DOS_FRAMEBUFFER
     free(terminal->previous_cells);
+    free(terminal->output_cells);
+#endif
     memset(terminal, 0, sizeof(*terminal));
 }
 
 void terminal_get_size(const Terminal *terminal, int *columns, int *rows)
 {
+#if TINYFM_DOS_FRAMEBUFFER
+    (void)terminal;
+    int width = TINYFM_COLUMNS;
+    int height = TINYFM_ROWS;
+#else
     int width = 80;
     int height = 25;
     CONSOLE_SCREEN_BUFFER_INFO info;
@@ -345,6 +451,7 @@ void terminal_get_size(const Terminal *terminal, int *columns, int *rows)
         width = info.srWindow.Right - info.srWindow.Left + 1;
         height = info.srWindow.Bottom - info.srWindow.Top + 1;
     }
+#endif
     if (columns != NULL) {
         *columns = width;
     }
@@ -353,6 +460,7 @@ void terminal_get_size(const Terminal *terminal, int *columns, int *rows)
     }
 }
 
+#if !TINYFM_DOS_FRAMEBUFFER
 static WORD color_attribute(uint8_t foreground, uint8_t background)
 {
     return (WORD)((foreground & 0x0fu) | ((background & 0x0fu) << 4u));
@@ -370,34 +478,76 @@ static WCHAR console_character(uint32_t codepoint)
     return (WCHAR)codepoint;
 }
 
-bool terminal_present(Terminal *terminal, const Screen *screen)
+static CHAR_INFO *desktop_output_cells(Terminal *terminal, size_t count)
+{
+    if (count > SIZE_MAX / sizeof(CHAR_INFO)) {
+        return NULL;
+    }
+    if (count <= terminal->output_capacity) {
+        return terminal->output_cells;
+    }
+    CHAR_INFO *cells = realloc(terminal->output_cells, count * sizeof(*cells));
+    if (cells == NULL) {
+        return NULL;
+    }
+    terminal->output_cells = cells;
+    terminal->output_capacity = count;
+    return cells;
+}
+#endif
+
+bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch)
 {
     if (!terminal->ui_active || screen->width <= 0 || screen->height <= 0) {
         return false;
     }
 
-    size_t count = (size_t)screen->width * (size_t)screen->height;
-    CHAR_INFO *output = malloc(count * sizeof(*output));
-    if (output == NULL) {
+    HANDLE handle = active_output_handle(terminal);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(handle, &info)) {
         return false;
     }
 
+    size_t count = (size_t)screen->width * (size_t)screen->height;
+#if TINYFM_DOS_FRAMEBUFFER
+    ScratchMark mark = scratch_mark(scratch);
+    CHAR_INFO *output = scratch_alloc(scratch, count * sizeof(*output));
+    if (output == NULL) {
+        scratch_rewind(scratch, mark);
+        return false;
+    }
+#else
+    (void)scratch;
+    CHAR_INFO *output = desktop_output_cells(terminal, count);
+    if (output == NULL) {
+        return false;
+    }
+#endif
+
+#if TINYFM_DOS_FRAMEBUFFER
+    const uint8_t *fb = screen->framebuffer;
+    for (size_t index = 0; index < count; ++index) {
+        uint8_t character = fb[index * 2u];
+        uint8_t attribute = fb[index * 2u + 1u];
+        uint32_t codepoint = dosfb_cp437_to_unicode(character);
+        output[index].Char.UnicodeChar =
+            codepoint > 0xffffu ? L'?' : (WCHAR)codepoint;
+        output[index].Attributes = (WORD)attribute;
+    }
+
+    bool full_redraw = true;
+#else
     for (size_t index = 0; index < count; ++index) {
         output[index].Char.UnicodeChar = console_character(screen->cells[index].codepoint);
         output[index].Attributes = color_attribute(screen->cells[index].foreground,
                                                    screen->cells[index].background);
     }
 
-    HANDLE handle = active_output_handle(terminal);
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    if (!GetConsoleScreenBufferInfo(handle, &info)) {
-        free(output);
-        return false;
-    }
-
     bool full_redraw = !terminal->previous_valid ||
                        terminal->previous_width != screen->width ||
                        terminal->previous_height != screen->height;
+#endif
+
     bool success = true;
     COORD buffer_size = {(SHORT)screen->width, (SHORT)screen->height};
 
@@ -410,7 +560,9 @@ bool terminal_present(Terminal *terminal, const Screen *screen)
             .Bottom = (SHORT)(info.srWindow.Top + screen->height - 1)
         };
         success = WriteConsoleOutputW(handle, output, buffer_size, origin, &target) != 0;
-    } else {
+    }
+#if !TINYFM_DOS_FRAMEBUFFER
+    else {
         for (int row = 0; row < screen->height; ++row) {
             int first;
             int last;
@@ -431,11 +583,21 @@ bool terminal_present(Terminal *terminal, const Screen *screen)
             }
         }
     }
+#endif
 
-    free(output);
+#if TINYFM_DOS_FRAMEBUFFER
+    scratch_rewind(scratch, mark);
+#endif
+
+#if TINYFM_DOS_FRAMEBUFFER
+    if (!success) {
+        return false;
+    }
+#else
     if (!success || !save_presented_screen(terminal, screen)) {
         return false;
     }
+#endif
 
     if (terminal->cursor_visible &&
         terminal->cursor_x >= 0 && terminal->cursor_y >= 0 &&
@@ -447,6 +609,7 @@ bool terminal_present(Terminal *terminal, const Screen *screen)
     } else {
         apply_console_cursor(handle, false, 0, 0);
     }
+
     return true;
 }
 
@@ -576,6 +739,7 @@ Input terminal_read_input(int timeout_ms)
 #include <unistd.h>
 
 typedef struct {
+    Scratch *scratch;
     char *data;
     size_t length;
     size_t capacity;
@@ -592,7 +756,7 @@ static bool output_reserve(OutputBuffer *buffer, size_t additional)
         return true;
     }
 
-    size_t capacity = buffer->capacity == 0 ? 4096 : buffer->capacity;
+    size_t capacity = buffer->capacity == 0 ? 512 : buffer->capacity;
     while (capacity < required) {
         if (capacity > SIZE_MAX / 2) {
             capacity = required;
@@ -601,12 +765,22 @@ static bool output_reserve(OutputBuffer *buffer, size_t additional)
         capacity *= 2;
     }
 
+#if TINYFM_DOS_FRAMEBUFFER
+    char *data = scratch_alloc(buffer->scratch, capacity);
+    if (data == NULL) {
+        return false;
+    }
+    if (buffer->length > 0 && buffer->data != NULL) {
+        memcpy(data, buffer->data, buffer->length);
+    }
+    buffer->data = data;
+#else
     char *data = realloc(buffer->data, capacity);
     if (data == NULL) {
         return false;
     }
-
     buffer->data = data;
+#endif
     buffer->capacity = capacity;
     return true;
 }
@@ -639,18 +813,16 @@ static bool output_append_format(OutputBuffer *buffer, const char *format, ...)
         return output_append_bytes(buffer, local, (size_t)length);
     }
 
-    size_t required = (size_t)length + 1;
-    char *large = malloc(required);
-    if (large == NULL) {
+    size_t text_length = (size_t)length;
+    if (!output_reserve(buffer, text_length + 1u)) {
         return false;
     }
 
     va_start(arguments, format);
-    vsnprintf(large, required, format, arguments);
+    vsnprintf(buffer->data + buffer->length, text_length + 1u, format, arguments);
     va_end(arguments);
-    bool success = output_append_bytes(buffer, large, (size_t)length);
-    free(large);
-    return success;
+    buffer->length += text_length;
+    return true;
 }
 
 static bool write_all(const char *data, size_t length)
@@ -743,20 +915,28 @@ void terminal_enable_raw_input(Terminal *terminal)
 void terminal_shutdown(Terminal *terminal)
 {
     terminal_leave_ui(terminal);
+#if !TINYFM_DOS_FRAMEBUFFER
     free(terminal->previous_cells);
+#endif
     memset(terminal, 0, sizeof(*terminal));
 }
 
 void terminal_get_size(const Terminal *terminal, int *columns, int *rows)
 {
     (void)terminal;
+#if TINYFM_DOS_FRAMEBUFFER
+    int width = TINYFM_COLUMNS;
+    int height = TINYFM_ROWS;
+#else
     int width = 80;
     int height = 25;
     struct winsize size = {0};
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col != 0 && size.ws_row != 0) {
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 &&
+        size.ws_col != 0 && size.ws_row != 0) {
         width = size.ws_col;
         height = size.ws_row;
     }
+#endif
     if (columns != NULL) {
         *columns = width;
     }
@@ -806,74 +986,117 @@ static bool output_append_utf8(OutputBuffer *buffer, uint32_t codepoint)
     return output_append_bytes(buffer, encoded, length);
 }
 
-bool terminal_present(Terminal *terminal, const Screen *screen)
+bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch)
 {
     if (!terminal->ui_active || screen->width <= 0 || screen->height <= 0) {
         return false;
     }
 
+    ScratchMark frame_mark = scratch_mark(scratch);
+
+#if TINYFM_DOS_FRAMEBUFFER
+    bool full_redraw = true;
+#else
     bool full_redraw = !terminal->previous_valid ||
                        terminal->previous_width != screen->width ||
                        terminal->previous_height != screen->height;
+#endif
 
-    OutputBuffer output = {0};
-    int current_foreground = -1;
-    int current_background = -1;
     bool success = true;
+    OutputBuffer output = {.scratch = scratch};
 
     for (int row = 0; row < screen->height && success; ++row) {
+        ScratchMark row_mark = scratch_mark(scratch);
+#if TINYFM_DOS_FRAMEBUFFER
+        output = (OutputBuffer){.scratch = scratch};
+#else
+        output.length = 0;
+#endif
         int first = 0;
         int last = screen->width - 1;
+
+#if TINYFM_DOS_FRAMEBUFFER
+        (void)full_redraw;
+#else
         if (!full_redraw && !find_changed_run(terminal, screen, row, &first, &last)) {
+            scratch_rewind(scratch, row_mark);
             continue;
         }
+#endif
 
+        int current_foreground = -1;
+        int current_background = -1;
         success = output_append_format(&output, "\x1b[%d;%dH", row + 1, first + 1);
         for (int column = first; column <= last && success; ++column) {
+#if TINYFM_DOS_FRAMEBUFFER
+            const uint8_t *cell = screen->framebuffer +
+                ((size_t)row * (size_t)screen->width + (size_t)column) * 2u;
+            uint8_t foreground = (uint8_t)(cell[1] & 0x0fu);
+            uint8_t background = (uint8_t)((cell[1] >> 4u) & 0x0fu);
+            uint32_t codepoint = dosfb_cp437_to_unicode(cell[0]);
+#else
             Cell cell = *screen_const_cell(screen, column, row);
             if (cell.codepoint == CELL_WIDE_CONTINUATION) {
                 continue;
             }
+            uint8_t foreground = cell.foreground;
+            uint8_t background = cell.background;
+            uint32_t codepoint = cell.codepoint == 0 ? (uint32_t)' ' : cell.codepoint;
+#endif
 
-            if ((int)cell.foreground != current_foreground ||
-                (int)cell.background != current_background) {
-                current_foreground = cell.foreground;
-                current_background = cell.background;
+            if ((int)foreground != current_foreground || (int)background != current_background) {
+                current_foreground = foreground;
+                current_background = background;
                 success = output_append_format(
                     &output,
                     "\x1b[%d;%dm",
-                    ansi_color_code(cell.foreground, false),
-                    ansi_color_code(cell.background, true));
+                    ansi_color_code(foreground, false),
+                    ansi_color_code(background, true));
             }
 
-            uint32_t codepoint = cell.codepoint == 0 ? (uint32_t)' ' : cell.codepoint;
             success = output_append_utf8(&output, codepoint);
         }
-    }
 
-    if (success) {
-        success = output_append_bytes(&output, "\x1b[0m", 4);
-    }
-
-    if (success) {
-        if (terminal->cursor_visible &&
-            terminal->cursor_x >= 0 && terminal->cursor_y >= 0 &&
-            terminal->cursor_x < screen->width && terminal->cursor_y < screen->height) {
-            success = output_append_format(&output,
-                                           "\x1b[3 q\x1b[%d;%dH\x1b[?25h",
-                                           terminal->cursor_y + 1,
-                                           terminal->cursor_x + 1);
-        } else {
-            success = output_append_bytes(&output, "\x1b[?25l", 6);
+        if (success && output.length > 0) {
+            success = write_all(output.data, output.length);
         }
+        scratch_rewind(scratch, row_mark);
     }
 
-    if (success && output.length > 0) {
-        success = write_all(output.data, output.length);
+    if (success) {
+        ScratchMark tail_mark = scratch_mark(scratch);
+#if TINYFM_DOS_FRAMEBUFFER
+        output = (OutputBuffer){.scratch = scratch};
+#else
+        output.length = 0;
+#endif
+        success = output_append_bytes(&output, "\x1b[0m", 4);
+        if (success) {
+            if (terminal->cursor_visible &&
+                terminal->cursor_x >= 0 && terminal->cursor_y >= 0 &&
+                terminal->cursor_x < screen->width && terminal->cursor_y < screen->height) {
+                success = output_append_format(&output,
+                                               "\x1b[3 q\x1b[%d;%dH\x1b[?25h",
+                                               terminal->cursor_y + 1,
+                                               terminal->cursor_x + 1);
+            } else {
+                success = output_append_bytes(&output, "\x1b[?25l", 6);
+            }
+        }
+        if (success && output.length > 0) {
+            success = write_all(output.data, output.length);
+        }
+        scratch_rewind(scratch, tail_mark);
     }
 
+    scratch_rewind(scratch, frame_mark);
+
+#if TINYFM_DOS_FRAMEBUFFER
+    return success;
+#else
     free(output.data);
     return success && save_presented_screen(terminal, screen);
+#endif
 }
 
 static bool byte_available(int timeout_ms)
@@ -939,7 +1162,6 @@ static void read_escape_sequence(Input *input)
 
     int third = read_byte();
 
-    /* ESC O x (SS3): arrows, and F2/F3 on many Linux/WSL terminals. */
     if (second == 'O') {
         if (map_cursor_letter(third, input)) {
             return;

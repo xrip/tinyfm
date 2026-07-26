@@ -8,13 +8,26 @@
   "configurePresets": [
     {
       "name": "zig-windows",
-      "displayName": "Zig Windows (x86_64-windows-gnu)",
+      "displayName": "Embedded host check — Zig Windows",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/x86_64-windows-gnu-minsizerel",
       "toolchainFile": "${sourceDir}/cmake/zig.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "MinSizeRel",
-        "TINYFM_ZIG_TARGET": "x86_64-windows-gnu"
+        "TINYFM_ZIG_TARGET": "x86_64-windows-gnu",
+        "TINYFM_PROFILE": "embedded"
+      }
+    },
+    {
+      "name": "desktop-windows",
+      "displayName": "Full desktop — Zig Windows",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/desktop-windows-minsizerel",
+      "toolchainFile": "${sourceDir}/cmake/zig.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "MinSizeRel",
+        "TINYFM_ZIG_TARGET": "x86_64-windows-gnu",
+        "TINYFM_PROFILE": "desktop"
       }
     },
     {
@@ -25,7 +38,8 @@
       "toolchainFile": "${sourceDir}/cmake/zig.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "MinSizeRel",
-        "TINYFM_ZIG_TARGET": "x86_64-linux-gnu"
+        "TINYFM_ZIG_TARGET": "x86_64-linux-gnu",
+        "TINYFM_PROFILE": "embedded"
       }
     }
   ],
@@ -37,6 +51,10 @@
     {
       "name": "zig-linux",
       "configurePreset": "zig-linux"
+    },
+    {
+      "name": "desktop-windows",
+      "configurePreset": "desktop-windows"
     }
   ]
 }

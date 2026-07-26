@@ -1,15 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 
+#include "scratch.h"
 #include "terminal.h"
+#include "tinyfm.h"
+#if TINYFM_ZIP_SUPPORT
 #include "zip.h"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <locale.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,24 +26,52 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if TINYFM_SHELL_SUPPORT
 #include <shellapi.h>
+#endif
 #include <direct.h>
 #include <wchar.h>
 #else
+#if TINYFM_SHELL_SUPPORT
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #endif
 
+#ifndef TINYFM_EMBEDDED_PROFILE
+#define TINYFM_EMBEDDED_PROFILE 1
+#endif
+
+#if TINYFM_EMBEDDED_PROFILE
+/* Long paths cost RAM in every panel and operation. */
+#if !defined(PATH_MAX) || PATH_MAX > 192
+#ifdef PATH_MAX
+#undef PATH_MAX
+#endif
+#define PATH_MAX 192
+#endif
+#define STATUS_CAPACITY 128u
+#define COMMAND_CAPACITY 256u
+#define DIALOG_TEXT_CAPACITY 128u
+#define VIEWER_MAX_BYTES 3072u
+#define PANEL_MAX_ENTRIES 64u
+#define PANEL_NAME_BYTES 2048u
+#define ROOT_CAPACITY 8
+#define ROOT_PATH_CAPACITY 16
+#else
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
-
 #define STATUS_CAPACITY 256u
 #define COMMAND_CAPACITY 1024u
 #define DIALOG_TEXT_CAPACITY 256u
-#define CLOCK_UPDATE_MS 1000
 #define VIEWER_MAX_BYTES (8u * 1024u * 1024u)
 #define PANEL_CURSOR_MEMORY 32u
+#define ROOT_CAPACITY 32
+#define ROOT_PATH_CAPACITY 64
+#endif
+
+#define CLOCK_UPDATE_MS 1000
 #define MIN_COLUMNS 60
 #define MIN_ROWS 14
 #define DIALOG_PREFERRED_WIDTH 50
@@ -51,8 +82,8 @@
 #define FAST_FIND_HEIGHT 3
 #define FAST_FIND_FIELD_WIDTH 18
 #define DRIVE_ITEM_WIDTH 4
-#define ROOT_CAPACITY 32
-#define ROOT_PATH_CAPACITY 64
+#define MIN_SCRATCH_BYTES 9600u
+#define ALIGN_SIZE(size, alignment) (((size) + (alignment) - 1u) & ~((alignment) - 1u))
 
 typedef enum {
     ENTRY_PARENT,
@@ -66,46 +97,66 @@ typedef enum {
     SORT_BY_WRITE_TIME,
     SORT_BY_SIZE,
     SORT_UNSORTED,
+#if !TINYFM_EMBEDDED_PROFILE
     SORT_BY_CREATION_TIME,
     SORT_BY_ACCESS_TIME
+#endif
 } SortMode;
 
 typedef struct {
     char *name;
-    EntryKind kind;
     int64_t size;
     time_t modified_at;
+#if !TINYFM_EMBEDDED_PROFILE
     time_t created_at;
     time_t accessed_at;
+#endif
     size_t load_index;
+    EntryKind kind;
     bool size_known;
     bool executable;
     bool hidden;
     bool system_file;
 } FileEntry;
 
+#if !TINYFM_EMBEDDED_PROFILE
 typedef struct {
     char *path;
     char *name;
 } CursorMemory;
+#endif
 
 typedef struct {
+#if TINYFM_ZIP_SUPPORT
+    Scratch *scratch;
+#endif
     char path[PATH_MAX];
+#if TINYFM_ZIP_SUPPORT
     char zip_path[PATH_MAX];
     char zip_prefix[PATH_MAX];
+#endif
+#if TINYFM_EMBEDDED_PROFILE
+    FileEntry entries[PANEL_MAX_ENTRIES];
+    char name_arena[PANEL_NAME_BYTES];
+    size_t name_arena_used;
+#else
     FileEntry *entries;
-    size_t entry_count;
     size_t entry_capacity;
+#endif
+    size_t entry_count;
     size_t selected;
     size_t directory_count;
     size_t file_count;
     int64_t total_file_size;
     char status[STATUS_CAPACITY];
     bool show_hidden;
+    bool truncated;
     SortMode sort_mode;
     bool sort_reverse;
+#if !TINYFM_EMBEDDED_PROFILE
     CursorMemory cursor_memory[PANEL_CURSOR_MEMORY];
     size_t cursor_memory_count;
+#endif
 } Panel;
 
 typedef struct {
@@ -119,9 +170,13 @@ typedef struct {
 } ViewerLine;
 
 typedef struct {
+#if TINYFM_EMBEDDED_PROFILE
+    char data[VIEWER_MAX_BYTES + 1u];
+#else
     char *data;
-    size_t byte_size;
     ViewerLine *lines;
+#endif
+    size_t byte_size;
     size_t line_count;
     size_t top_line;
     size_t left_column;
@@ -149,6 +204,7 @@ typedef struct {
 } Dialog;
 
 typedef struct {
+    Scratch scratch;
     Terminal terminal;
     Screen screen;
     Panel panels[2];
@@ -156,8 +212,20 @@ typedef struct {
     Dialog dialog;
     int active_panel;
     bool running;
+#if TINYFM_SHELL_SUPPORT
     char command[COMMAND_CAPACITY];
+#endif
 } App;
+
+#if TINYFM_EMBEDDED_PROFILE
+_Static_assert(TINYFM_HEAP_BYTES + TINYFM_STACK_BYTES +
+                   TINYFM_ALLOCATOR_OVERHEAD_BYTES == TINYFM_RAM_BYTES,
+               "RAM parts must match the total RAM budget");
+_Static_assert(TINYFM_RAM_BYTES <= 32768, "RAM budget must be at most 32 KiB");
+_Static_assert(ALIGN_SIZE(sizeof(App), _Alignof(max_align_t)) + MIN_SCRATCH_BYTES <=
+                   TINYFM_HEAP_BYTES,
+               "App and scratch must fit in the app heap budget");
+#endif
 
 static const Style STYLE_PANEL = {COLOR_WHITE, COLOR_BLUE};
 static const Style STYLE_BORDER = {COLOR_LIGHT_CYAN, COLOR_BLUE};
@@ -179,15 +247,17 @@ static const Style STYLE_DIALOG = {COLOR_BLACK, COLOR_LIGHT_GRAY};
 static const Style STYLE_DIALOG_TITLE = {COLOR_BRIGHT_YELLOW, COLOR_LIGHT_GRAY};
 static const Style STYLE_DIALOG_FIELD = {COLOR_WHITE, COLOR_BLACK};
 
+#if !TINYFM_EMBEDDED_PROFILE
 static char *duplicate_string(const char *source)
 {
-    size_t length = strlen(source) + 1;
+    size_t length = strlen(source) + 1u;
     char *copy = malloc(length);
     if (copy != NULL) {
         memcpy(copy, source, length);
     }
     return copy;
 }
+#endif
 
 static uint32_t utf8_decode(const char **cursor)
 {
@@ -304,15 +374,6 @@ static int utf8_width(const char *text)
     return width;
 }
 
-static Cell styled_cell(uint32_t codepoint, Style style)
-{
-    return (Cell){
-        .codepoint = codepoint,
-        .foreground = (uint8_t)style.foreground,
-        .background = (uint8_t)style.background
-    };
-}
-
 static void screen_fill_rect(Screen *screen,
                              int x,
                              int y,
@@ -323,10 +384,12 @@ static void screen_fill_rect(Screen *screen,
 {
     for (int row = 0; row < height; ++row) {
         for (int column = 0; column < width; ++column) {
-            Cell *cell = screen_cell(screen, x + column, y + row);
-            if (cell != NULL) {
-                *cell = styled_cell(codepoint, style);
-            }
+            screen_write(screen,
+                         x + column,
+                         y + row,
+                         codepoint,
+                         (uint8_t)style.foreground,
+                         (uint8_t)style.background);
         }
     }
 }
@@ -347,17 +410,20 @@ static int screen_put_codepoint(Screen *screen,
         width = 1;
     }
 
-    Cell *first = screen_cell(screen, x, y);
-    if (first == NULL) {
-        return 0;
-    }
-    *first = styled_cell(codepoint, style);
+    screen_write(screen,
+                 x,
+                 y,
+                 codepoint,
+                 (uint8_t)style.foreground,
+                 (uint8_t)style.background);
 
     if (width == 2) {
-        Cell *second = screen_cell(screen, x + 1, y);
-        if (second != NULL) {
-            *second = styled_cell(CELL_WIDE_CONTINUATION, style);
-        }
+        screen_write(screen,
+                     x + 1,
+                     y,
+                     CELL_WIDE_CONTINUATION,
+                     (uint8_t)style.foreground,
+                     (uint8_t)style.background);
     }
     return width;
 }
@@ -473,21 +539,6 @@ static bool wide_to_utf8(const wchar_t *wide, char *utf8, size_t capacity)
            WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)capacity, NULL, NULL) > 0;
 }
 
-static char *wide_to_utf8_dup(const wchar_t *wide)
-{
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
-    if (needed <= 0) {
-        return NULL;
-    }
-
-    char *utf8 = malloc((size_t)needed);
-    if (utf8 == NULL || !wide_to_utf8(wide, utf8, (size_t)needed)) {
-        free(utf8);
-        return NULL;
-    }
-    return utf8;
-}
-
 static time_t filetime_to_time_t(FILETIME file_time)
 {
     ULARGE_INTEGER value;
@@ -524,6 +575,11 @@ static FILE *fopen_utf8(const char *path, const char *mode)
         return NULL;
     }
     return _wfopen(wide_path, wide_mode);
+}
+#else
+static FILE *fopen_utf8(const char *path, const char *mode)
+{
+    return fopen(path, mode);
 }
 #endif
 
@@ -618,45 +674,55 @@ static bool file_is_executable(const char *name, mode_t mode)
 
 static bool panel_in_zip(const Panel *panel)
 {
+#if TINYFM_ZIP_SUPPORT
     return panel->zip_path[0] != '\0';
+#else
+    (void)panel;
+    return false;
+#endif
 }
 
+#if TINYFM_ZIP_SUPPORT
 static void panel_clear_zip(Panel *panel)
 {
     panel->zip_path[0] = '\0';
     panel->zip_prefix[0] = '\0';
 }
+#endif
 
 static void panel_format_location(const Panel *panel, char *output, size_t capacity)
 {
     if (capacity == 0) {
         return;
     }
-    if (panel->zip_prefix[0] == '\0') {
-        snprintf(output, capacity, "%s", panel->path);
+#if TINYFM_ZIP_SUPPORT
+    if (panel->zip_prefix[0] != '\0') {
+        size_t used = 0;
+        for (const char *path = panel->path; *path != '\0' && used + 1u < capacity; ++path) {
+            output[used++] = *path;
+        }
+        if (used + 1u < capacity) {
+            output[used++] = path_separator();
+        }
+        for (const char *prefix = panel->zip_prefix; *prefix != '\0' && used + 1u < capacity;) {
+            char character = *prefix++;
+            if (*prefix == '\0' && (character == '/' || character == '\\')) {
+                break;
+            }
+            if (character == '/') {
+                character = path_separator();
+            }
+            output[used++] = character;
+        }
+        output[used] = '\0';
         return;
     }
+#endif
 
-    size_t used = 0;
-    for (const char *path = panel->path; *path != '\0' && used + 1u < capacity; ++path) {
-        output[used++] = *path;
-    }
-    if (used + 1u < capacity) {
-        output[used++] = path_separator();
-    }
-    for (const char *prefix = panel->zip_prefix; *prefix != '\0' && used + 1u < capacity;) {
-        char character = *prefix++;
-        if (*prefix == '\0' && (character == '/' || character == '\\')) {
-            break;
-        }
-        if (character == '/') {
-            character = path_separator();
-        }
-        output[used++] = character;
-    }
-    output[used] = '\0';
+    snprintf(output, capacity, "%s", panel->path);
 }
 
+#if TINYFM_ZIP_SUPPORT
 static const char *path_base_name(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -667,32 +733,78 @@ static const char *path_base_name(const char *path)
     }
     return last == NULL ? path : last + 1;
 }
+#endif
+
+static char *panel_intern_name(Panel *panel, const char *source)
+{
+#if TINYFM_EMBEDDED_PROFILE
+    size_t length = strlen(source) + 1u;
+    if (length > PANEL_NAME_BYTES - panel->name_arena_used) {
+        panel->truncated = true;
+        return NULL;
+    }
+    char *copy = panel->name_arena + panel->name_arena_used;
+    memcpy(copy, source, length);
+    panel->name_arena_used += length;
+    return copy;
+#else
+    (void)panel;
+    return duplicate_string(source);
+#endif
+}
+
+#ifdef _WIN32
+static char *panel_intern_wide_name(Panel *panel, const wchar_t *wide)
+{
+    char utf8[PATH_MAX];
+    if (!wide_to_utf8(wide, utf8, sizeof(utf8))) {
+        return NULL;
+    }
+    return panel_intern_name(panel, utf8);
+}
+#endif
 
 static void panel_clear_entries(Panel *panel)
 {
+#if TINYFM_EMBEDDED_PROFILE
+    panel->name_arena_used = 0;
+#else
     for (size_t index = 0; index < panel->entry_count; ++index) {
         free(panel->entries[index].name);
     }
     free(panel->entries);
     panel->entries = NULL;
-    panel->entry_count = 0;
     panel->entry_capacity = 0;
+#endif
+    panel->entry_count = 0;
     panel->directory_count = 0;
     panel->file_count = 0;
     panel->total_file_size = 0;
+    panel->truncated = false;
 }
 
 static bool panel_add_entry(Panel *panel, FileEntry entry)
 {
+#if TINYFM_EMBEDDED_PROFILE
+    if (panel->entry_count >= PANEL_MAX_ENTRIES) {
+        panel->truncated = true;
+        return false;
+    }
+#else
     if (panel->entry_count == panel->entry_capacity) {
-        size_t new_capacity = panel->entry_capacity == 0 ? 64 : panel->entry_capacity * 2;
-        FileEntry *new_entries = realloc(panel->entries, new_capacity * sizeof(*new_entries));
-        if (new_entries == NULL) {
+        size_t capacity = panel->entry_capacity == 0 ? 64u : panel->entry_capacity * 2u;
+        if (capacity < panel->entry_capacity ||
+            capacity > SIZE_MAX / sizeof(*panel->entries)) {
             return false;
         }
-        panel->entries = new_entries;
-        panel->entry_capacity = new_capacity;
+        FileEntry *entries = realloc(panel->entries, capacity * sizeof(*entries));
+        if (entries == NULL) {
+            return false;
+        }
+        panel->entries = entries;
+        panel->entry_capacity = capacity;
     }
+#endif
 
     entry.load_index = panel->entry_count;
     panel->entries[panel->entry_count++] = entry;
@@ -702,7 +814,9 @@ static bool panel_add_entry(Panel *panel, FileEntry entry)
 static bool panel_add_content_entry(Panel *panel, FileEntry entry)
 {
     if (entry.name == NULL || !panel_add_entry(panel, entry)) {
+#if !TINYFM_EMBEDDED_PROFILE
         free(entry.name);
+#endif
         return false;
     }
 
@@ -741,11 +855,18 @@ static void file_attributes(const char *full_path,
 }
 #endif
 
-static Panel *g_sort_panel;
-
 /* Order matches SortMode / FAR Ctrl+F3..F9 letters. */
-static const char SORT_LETTERS[] = {'n', 'e', 'w', 's', 'u', 'c', 'a'};
+static const char SORT_LETTERS[] = {
+    'n', 'e', 'w', 's', 'u',
+#if !TINYFM_EMBEDDED_PROFILE
+    'c', 'a'
+#endif
+};
+#if TINYFM_EMBEDDED_PROFILE
+_Static_assert(sizeof(SORT_LETTERS) == (size_t)SORT_UNSORTED + 1u,
+#else
 _Static_assert(sizeof(SORT_LETTERS) == (size_t)SORT_BY_ACCESS_TIME + 1u,
+#endif
                "SORT_LETTERS must match SortMode");
 
 static const char *file_extension(const char *name)
@@ -762,17 +883,14 @@ static int compare_ordered(int64_t left, int64_t right)
     return (left > right) - (left < right);
 }
 
-static int compare_entries(const void *left_pointer, const void *right_pointer)
+static int compare_entries(const Panel *panel, const FileEntry *left, const FileEntry *right)
 {
-    const FileEntry *left = left_pointer;
-    const FileEntry *right = right_pointer;
-
     if (left->kind != right->kind) {
         return (int)left->kind - (int)right->kind;
     }
 
     int result = 0;
-    switch (g_sort_panel->sort_mode) {
+    switch (panel->sort_mode) {
         case SORT_BY_EXTENSION:
             result = compare_names(file_extension(left->name), file_extension(right->name));
             break;
@@ -785,22 +903,24 @@ static int compare_entries(const void *left_pointer, const void *right_pointer)
         case SORT_UNSORTED:
             result = compare_ordered((int64_t)left->load_index, (int64_t)right->load_index);
             break;
+#if !TINYFM_EMBEDDED_PROFILE
         case SORT_BY_CREATION_TIME:
             result = compare_ordered((int64_t)left->created_at, (int64_t)right->created_at);
             break;
         case SORT_BY_ACCESS_TIME:
             result = compare_ordered((int64_t)left->accessed_at, (int64_t)right->accessed_at);
             break;
+#endif
         case SORT_BY_NAME:
             result = compare_names(left->name, right->name);
             break;
     }
 
-    if (result == 0 && g_sort_panel->sort_mode != SORT_BY_NAME &&
-        g_sort_panel->sort_mode != SORT_UNSORTED) {
+    if (result == 0 && panel->sort_mode != SORT_BY_NAME &&
+        panel->sort_mode != SORT_UNSORTED) {
         result = compare_names(left->name, right->name);
     }
-    if (g_sort_panel->sort_reverse) {
+    if (panel->sort_reverse) {
         result = -result;
     }
     return result;
@@ -811,9 +931,16 @@ static void panel_apply_sort(Panel *panel)
     if (panel->entry_count <= 1) {
         return;
     }
-    g_sort_panel = panel;
-    qsort(panel->entries, panel->entry_count, sizeof(*panel->entries), compare_entries);
-    g_sort_panel = NULL;
+    for (size_t index = 1; index < panel->entry_count; ++index) {
+        FileEntry entry = panel->entries[index];
+        size_t insertion = index;
+        while (insertion > 0 &&
+               compare_entries(panel, &entry, &panel->entries[insertion - 1u]) < 0) {
+            panel->entries[insertion] = panel->entries[insertion - 1u];
+            --insertion;
+        }
+        panel->entries[insertion] = entry;
+    }
 }
 
 static char panel_sort_letter(const Panel *panel)
@@ -831,8 +958,11 @@ static void panel_set_sort_mode(Panel *panel, SortMode mode)
         panel->sort_reverse = !panel->sort_reverse;
     } else {
         panel->sort_mode = mode;
-        panel->sort_reverse = mode == SORT_BY_WRITE_TIME || mode == SORT_BY_SIZE ||
-                              mode == SORT_BY_CREATION_TIME || mode == SORT_BY_ACCESS_TIME;
+        panel->sort_reverse = mode == SORT_BY_WRITE_TIME || mode == SORT_BY_SIZE
+#if !TINYFM_EMBEDDED_PROFILE
+                           || mode == SORT_BY_CREATION_TIME || mode == SORT_BY_ACCESS_TIME
+#endif
+                           ;
     }
     panel_apply_sort(panel);
 }
@@ -845,58 +975,57 @@ static SortMode sort_mode_for_key(Key key)
         case KEY_CTRL_F5: return SORT_BY_WRITE_TIME;
         case KEY_CTRL_F6: return SORT_BY_SIZE;
         case KEY_CTRL_F7: return SORT_UNSORTED;
+#if !TINYFM_EMBEDDED_PROFILE
         case KEY_CTRL_F8: return SORT_BY_CREATION_TIME;
         case KEY_CTRL_F9: return SORT_BY_ACCESS_TIME;
+#endif
         default: return SORT_BY_NAME;
     }
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
 static void panel_remember_cursor(Panel *panel)
 {
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
-    if (location[0] == '\0' || panel->entry_count == 0 ||
-        panel->selected >= panel->entry_count) {
+    if (location[0] == '\0' || panel->selected >= panel->entry_count) {
         return;
     }
 
     const char *name = panel->entries[panel->selected].name;
     for (size_t index = 0; index < panel->cursor_memory_count; ++index) {
-        if (strcmp(panel->cursor_memory[index].path, location) == 0) {
-            if (strcmp(panel->cursor_memory[index].name, name) == 0) {
-                return;
-            }
-            char *copy = duplicate_string(name);
-            if (copy == NULL) {
-                return;
-            }
-            free(panel->cursor_memory[index].name);
-            panel->cursor_memory[index].name = copy;
+        CursorMemory *memory = &panel->cursor_memory[index];
+        if (strcmp(memory->path, location) != 0) {
+            continue;
+        }
+        if (strcmp(memory->name, name) == 0) {
             return;
         }
+        char *copy = duplicate_string(name);
+        if (copy != NULL) {
+            free(memory->name);
+            memory->name = copy;
+        }
+        return;
     }
 
     if (panel->cursor_memory_count == PANEL_CURSOR_MEMORY) {
         free(panel->cursor_memory[0].path);
         free(panel->cursor_memory[0].name);
-        memmove(&panel->cursor_memory[0],
-                &panel->cursor_memory[1],
+        memmove(panel->cursor_memory,
+                panel->cursor_memory + 1,
                 (PANEL_CURSOR_MEMORY - 1u) * sizeof(panel->cursor_memory[0]));
         --panel->cursor_memory_count;
     }
 
-    char *path_copy = duplicate_string(location);
+    char *path = duplicate_string(location);
     char *name_copy = duplicate_string(name);
-    if (path_copy == NULL || name_copy == NULL) {
-        free(path_copy);
+    if (path == NULL || name_copy == NULL) {
+        free(path);
         free(name_copy);
         return;
     }
-
-    panel->cursor_memory[panel->cursor_memory_count++] = (CursorMemory){
-        .path = path_copy,
-        .name = name_copy
-    };
+    panel->cursor_memory[panel->cursor_memory_count++] = (CursorMemory){path, name_copy};
 }
 
 static const char *panel_recalled_cursor(const Panel *panel, const char *path)
@@ -908,6 +1037,7 @@ static const char *panel_recalled_cursor(const Panel *panel, const char *path)
     }
     return NULL;
 }
+#endif
 
 static void panel_select_name(Panel *panel, const char *name)
 {
@@ -921,32 +1051,28 @@ static void panel_select_name(Panel *panel, const char *name)
 
 static bool match_glob_ci(const char *pattern, const char *text)
 {
-    while (*pattern != '\0') {
-        if (*pattern == '*') {
-            ++pattern;
-            if (*pattern == '\0') {
-                return true;
-            }
-            while (*text != '\0') {
-                if (match_glob_ci(pattern, text)) {
-                    return true;
-                }
-                ++text;
-            }
-            return match_glob_ci(pattern, text);
-        }
+    const char *star = NULL;
+    const char *retry = NULL;
 
-        if (*text == '\0') {
+    while (*text != '\0') {
+        if (*pattern == '?' ||
+            tolower((unsigned char)*pattern) == tolower((unsigned char)*text)) {
+            ++pattern;
+            ++text;
+        } else if (*pattern == '*') {
+            star = pattern++;
+            retry = text;
+        } else if (star != NULL) {
+            pattern = star + 1;
+            text = ++retry;
+        } else {
             return false;
         }
-        if (*pattern != '?' &&
-            tolower((unsigned char)*pattern) != tolower((unsigned char)*text)) {
-            return false;
-        }
-        ++pattern;
-        ++text;
     }
-    return *text == '\0';
+    while (*pattern == '*') {
+        ++pattern;
+    }
+    return *pattern == '\0';
 }
 
 static bool panel_fast_find(Panel *panel, const char *pattern, bool next)
@@ -1021,23 +1147,30 @@ static bool panel_load(Panel *panel, const char *requested_path)
 
     const bool same_directory = panel->path[0] != '\0' &&
                                 strcmp(panel->path, canonical_path) == 0;
-    char *selected_name = NULL;
+    char selected_name[PATH_MAX] = "";
     if (same_directory) {
         if (panel->selected < panel->entry_count) {
-            selected_name = duplicate_string(panel->entries[panel->selected].name);
+            snprintf(selected_name, sizeof(selected_name), "%s",
+                     panel->entries[panel->selected].name);
         }
+#if !TINYFM_EMBEDDED_PROFILE
     } else {
         panel_remember_cursor(panel);
+#endif
     }
 
     panel_clear_entries(panel);
+#if TINYFM_ZIP_SUPPORT
     panel_clear_zip(panel);
+#endif
     snprintf(panel->path, sizeof(panel->path), "%s", canonical_path);
 
     if (!path_is_root(panel->path)) {
         time_t parent_modified_at = 0;
+#if !TINYFM_EMBEDDED_PROFILE
         time_t parent_created_at = 0;
         time_t parent_accessed_at = 0;
+#endif
         char parent_path[PATH_MAX];
         if (path_join(parent_path, sizeof(parent_path), canonical_path, "..")) {
 #ifdef _WIN32
@@ -1046,37 +1179,44 @@ static bool panel_load(Panel *panel, const char *requested_path)
             if (utf8_to_wide(parent_path, wide_parent, PATH_MAX) &&
                 GetFileAttributesExW(wide_parent, GetFileExInfoStandard, &parent_data)) {
                 parent_modified_at = filetime_to_time_t(parent_data.ftLastWriteTime);
+#if !TINYFM_EMBEDDED_PROFILE
                 parent_created_at = filetime_to_time_t(parent_data.ftCreationTime);
                 parent_accessed_at = filetime_to_time_t(parent_data.ftLastAccessTime);
+#endif
             }
 #else
             struct stat parent_metadata = {0};
             if (stat(parent_path, &parent_metadata) == 0) {
                 parent_modified_at = parent_metadata.st_mtime;
+#if !TINYFM_EMBEDDED_PROFILE
                 parent_created_at = parent_metadata.st_ctime;
                 parent_accessed_at = parent_metadata.st_atime;
+#endif
             }
 #endif
         }
 
         FileEntry parent = {
-            .name = duplicate_string(".."),
+            .name = panel_intern_name(panel, ".."),
             .kind = ENTRY_PARENT,
             .size = 0,
             .modified_at = parent_modified_at,
+#if !TINYFM_EMBEDDED_PROFILE
             .created_at = parent_created_at,
             .accessed_at = parent_accessed_at,
+#endif
             .size_known = false,
             .executable = false,
             .hidden = false,
             .system_file = false
         };
         if (parent.name == NULL || !panel_add_entry(panel, parent)) {
+#if !TINYFM_EMBEDDED_PROFILE
             free(parent.name);
+#endif
 #ifndef _WIN32
             closedir(directory);
 #endif
-            free(selected_name);
             panel_set_status(panel, "Out of memory");
             return false;
         }
@@ -1088,7 +1228,6 @@ static bool panel_load(Panel *panel, const char *requested_path)
     if (!wide_find_pattern(wide_directory,
                            find_pattern,
                            sizeof(find_pattern) / sizeof(find_pattern[0]))) {
-        free(selected_name);
         panel_set_status(panel, "Path is too long");
         return false;
     }
@@ -1098,7 +1237,6 @@ static bool panel_load(Panel *panel, const char *requested_path)
     if (find_handle == INVALID_HANDLE_VALUE) {
         DWORD find_error = GetLastError();
         if (find_error != ERROR_FILE_NOT_FOUND) {
-            free(selected_name);
             panel_set_status(panel, "Cannot open folder");
             return false;
         }
@@ -1117,7 +1255,15 @@ static bool panel_load(Panel *panel, const char *requested_path)
 
             bool is_directory =
                 (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            char *name = wide_to_utf8_dup(find_data.cFileName);
+            char *name = panel_intern_wide_name(panel, find_data.cFileName);
+            if (name == NULL) {
+                if (panel->truncated) {
+                    break;
+                }
+                FindClose(find_handle);
+                panel_set_status(panel, "Out of memory");
+                return false;
+            }
             FileEntry entry = {
                 .name = name,
                 .kind = is_directory ? ENTRY_DIRECTORY : ENTRY_FILE,
@@ -1125,17 +1271,21 @@ static bool panel_load(Panel *panel, const char *requested_path)
                                      : (((int64_t)find_data.nFileSizeHigh << 32) |
                                         (int64_t)find_data.nFileSizeLow),
                 .modified_at = filetime_to_time_t(find_data.ftLastWriteTime),
+#if !TINYFM_EMBEDDED_PROFILE
                 .created_at = filetime_to_time_t(find_data.ftCreationTime),
                 .accessed_at = filetime_to_time_t(find_data.ftLastAccessTime),
+#endif
                 .size_known = !is_directory,
-                .executable = name != NULL && !is_directory && file_is_executable(name, 0),
+                .executable = !is_directory && file_is_executable(name, 0),
                 .hidden = hidden,
                 .system_file = system_file
             };
 
             if (!panel_add_content_entry(panel, entry)) {
+                if (panel->truncated) {
+                    break;
+                }
                 FindClose(find_handle);
-                free(selected_name);
                 panel_set_status(panel, "Out of memory");
                 return false;
             }
@@ -1178,13 +1328,24 @@ static bool panel_load(Panel *panel, const char *requested_path)
         }
 
         bool is_directory = S_ISDIR(metadata.st_mode);
+        char *name = panel_intern_name(panel, item->d_name);
+        if (name == NULL) {
+            if (panel->truncated) {
+                break;
+            }
+            closedir(directory);
+            panel_set_status(panel, "Out of memory");
+            return false;
+        }
         FileEntry entry = {
-            .name = duplicate_string(item->d_name),
+            .name = name,
             .kind = is_directory ? ENTRY_DIRECTORY : ENTRY_FILE,
             .size = is_directory ? 0 : (int64_t)metadata.st_size,
             .modified_at = metadata.st_mtime,
+#if !TINYFM_EMBEDDED_PROFILE
             .created_at = metadata.st_ctime,
             .accessed_at = metadata.st_atime,
+#endif
             .size_known = !is_directory,
             .executable = !is_directory && file_is_executable(item->d_name, metadata.st_mode),
             .hidden = hidden,
@@ -1192,8 +1353,10 @@ static bool panel_load(Panel *panel, const char *requested_path)
         };
 
         if (!panel_add_content_entry(panel, entry)) {
+            if (panel->truncated) {
+                break;
+            }
             closedir(directory);
-            free(selected_name);
             panel_set_status(panel, "Out of memory");
             return false;
         }
@@ -1204,14 +1367,15 @@ static bool panel_load(Panel *panel, const char *requested_path)
     panel_apply_sort(panel);
 
     panel->selected = 0;
-    const char *restore_name = selected_name;
+    const char *restore_name = selected_name[0] != '\0' ? selected_name : NULL;
+#if !TINYFM_EMBEDDED_PROFILE
     if (restore_name == NULL) {
         restore_name = panel_recalled_cursor(panel, panel->path);
     }
+#endif
     if (restore_name != NULL) {
         panel_select_name(panel, restore_name);
     }
-    free(selected_name);
 
     if (directory_error != 0) {
 #ifdef _WIN32
@@ -1219,6 +1383,8 @@ static bool panel_load(Panel *panel, const char *requested_path)
 #else
         panel_set_status(panel, "Read warning: %s", strerror(directory_error));
 #endif
+    } else if (panel->truncated) {
+        panel_set_status(panel, "Listing truncated");
     } else {
         panel->status[0] = '\0';
     }
@@ -1228,11 +1394,13 @@ static bool panel_load(Panel *panel, const char *requested_path)
 static void panel_destroy(Panel *panel)
 {
     panel_clear_entries(panel);
+#if !TINYFM_EMBEDDED_PROFILE
     for (size_t index = 0; index < panel->cursor_memory_count; ++index) {
         free(panel->cursor_memory[index].path);
         free(panel->cursor_memory[index].name);
     }
     panel->cursor_memory_count = 0;
+#endif
 }
 
 static FileEntry *panel_selected_entry(Panel *panel)
@@ -1258,88 +1426,156 @@ static bool panel_open_directory(Panel *panel, const char *name)
     return panel_load(panel, joined);
 }
 
+#if TINYFM_ZIP_SUPPORT
+static bool host_zip_read_at(void *context,
+                             uint32_t offset,
+                             void *buffer,
+                             size_t size)
+{
+    FILE *file = context;
+    if (offset > (uint32_t)LONG_MAX || fseek(file, (long)offset, SEEK_SET) != 0) {
+        return false;
+    }
+    return fread(buffer, 1, size, file) == size;
+}
+
 static bool panel_reload_zip(Panel *panel)
 {
+    ScratchMark mark = scratch_mark(panel->scratch);
+#if !TINYFM_EMBEDDED_PROFILE
+    char previous_location[PATH_MAX];
+    panel_format_location(panel, previous_location, sizeof(previous_location));
+#endif
+    FILE *file = fopen_utf8(panel->zip_path, "rb");
+    if (file == NULL || fseek(file, 0, SEEK_END) != 0) {
+        if (file != NULL) {
+            fclose(file);
+        }
+        panel_set_status(panel, "Cannot open zip: %s", strerror(errno));
+        return false;
+    }
+    long file_size = ftell(file);
+    if (file_size < 0 || (uint64_t)file_size > UINT32_MAX) {
+        fclose(file);
+        errno = EFBIG;
+        panel_set_status(panel, "Cannot open zip: %s", strerror(errno));
+        return false;
+    }
+    const ZipReader reader = {
+        .context = file,
+        .size = (uint32_t)file_size,
+        .read_at = host_zip_read_at
+    };
     ZipArchive zip;
-    if (!zip_open(&zip, panel->zip_path)) {
+    bool opened = zip_open(&zip, &reader, panel->scratch);
+    fclose(file);
+    if (!opened) {
+        scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Cannot open zip: %s", strerror(errno));
         return false;
     }
 
     ZipListing listing;
-    if (!zip_list_directory(&zip, panel->zip_prefix, &listing)) {
+    if (!zip_list_directory(&zip, panel->zip_prefix, &listing, panel->scratch)) {
         zip_close(&zip);
+        scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Cannot read zip: %s", strerror(errno));
         return false;
     }
     zip_close(&zip);
 
-    char location[PATH_MAX];
-    panel_format_location(panel, location, sizeof(location));
-    char *selected_name = NULL;
+    char selected_name[PATH_MAX] = "";
     if (panel->entry_count > 0 && panel->selected < panel->entry_count &&
         strcmp(panel->path, panel->zip_path) == 0) {
-        selected_name = duplicate_string(panel->entries[panel->selected].name);
+        snprintf(selected_name, sizeof(selected_name), "%s",
+                 panel->entries[panel->selected].name);
     }
 
     panel_clear_entries(panel);
     snprintf(panel->path, sizeof(panel->path), "%s", panel->zip_path);
 
     FileEntry parent = {
-        .name = duplicate_string(".."),
+        .name = panel_intern_name(panel, ".."),
         .kind = ENTRY_PARENT,
         .size = 0,
         .modified_at = 0,
+#if !TINYFM_EMBEDDED_PROFILE
         .created_at = 0,
         .accessed_at = 0,
+#endif
         .size_known = false,
         .executable = false,
         .hidden = false,
         .system_file = false
     };
     if (parent.name == NULL || !panel_add_entry(panel, parent)) {
+#if !TINYFM_EMBEDDED_PROFILE
         free(parent.name);
+#endif
         zip_listing_free(&listing);
-        free(selected_name);
+        scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Out of memory");
         return false;
     }
 
     for (size_t index = 0; index < listing.count; ++index) {
         const ZipEntry *zip_entry = &listing.entries[index];
+        char *name = panel_intern_name(panel, zip_entry->name);
+        if (name == NULL) {
+            if (panel->truncated) {
+                break;
+            }
+            zip_listing_free(&listing);
+            scratch_rewind(panel->scratch, mark);
+            panel_set_status(panel, "Out of memory");
+            return false;
+        }
         FileEntry entry = {
-            .name = duplicate_string(zip_entry->name),
+            .name = name,
             .kind = zip_entry->is_directory ? ENTRY_DIRECTORY : ENTRY_FILE,
             .size = zip_entry->is_directory ? 0 : (int64_t)zip_entry->size,
+#if TINYFM_EMBEDDED_PROFILE
+            .modified_at = 0,
+#else
             .modified_at = zip_entry->modified_at,
             .created_at = zip_entry->modified_at,
             .accessed_at = zip_entry->modified_at,
+#endif
             .size_known = !zip_entry->is_directory,
             .executable = false,
             .hidden = false,
             .system_file = false
         };
         if (!panel_add_content_entry(panel, entry)) {
+            if (panel->truncated) {
+                break;
+            }
             zip_listing_free(&listing);
-            free(selected_name);
+            scratch_rewind(panel->scratch, mark);
             panel_set_status(panel, "Out of memory");
             return false;
         }
     }
 
     zip_listing_free(&listing);
+    scratch_rewind(panel->scratch, mark);
     panel_apply_sort(panel);
 
     panel->selected = 0;
-    const char *restore_name = selected_name;
+    const char *restore_name = selected_name[0] != '\0' ? selected_name : NULL;
+#if !TINYFM_EMBEDDED_PROFILE
     if (restore_name == NULL) {
-        restore_name = panel_recalled_cursor(panel, location);
+        restore_name = panel_recalled_cursor(panel, previous_location);
     }
+#endif
     if (restore_name != NULL) {
         panel_select_name(panel, restore_name);
     }
-    free(selected_name);
-    panel->status[0] = '\0';
+    if (panel->truncated) {
+        panel_set_status(panel, "Listing truncated");
+    } else {
+        panel->status[0] = '\0';
+    }
     return true;
 }
 
@@ -1350,7 +1586,9 @@ static bool panel_enter_zip(Panel *panel, const char *zip_file_path)
         return false;
     }
 
+#if !TINYFM_EMBEDDED_PROFILE
     panel_remember_cursor(panel);
+#endif
     snprintf(panel->zip_path, sizeof(panel->zip_path), "%s", canonical_path);
     panel->zip_prefix[0] = '\0';
 
@@ -1374,7 +1612,9 @@ static bool panel_open_zip_directory(Panel *panel, const char *name)
         return false;
     }
 
+#if !TINYFM_EMBEDDED_PROFILE
     panel_remember_cursor(panel);
+#endif
     snprintf(panel->zip_prefix, sizeof(panel->zip_prefix), "%s", new_prefix);
     panel_clear_entries(panel);
     return panel_reload_zip(panel);
@@ -1403,8 +1643,9 @@ static bool panel_zip_go_parent(Panel *panel)
         return true;
     }
 
+#if !TINYFM_EMBEDDED_PROFILE
     panel_remember_cursor(panel);
-
+#endif
     char left_name[PATH_MAX];
     size_t length = strlen(panel->zip_prefix);
     if (length > 0 && panel->zip_prefix[length - 1] == '/') {
@@ -1428,34 +1669,18 @@ static bool panel_zip_go_parent(Panel *panel)
     panel_select_name(panel, left_name);
     return true;
 }
-
-static void trim_fraction_zeros(char *text)
-{
-    char *decimal_point = strchr(text, '.');
-    if (decimal_point == NULL) {
-        decimal_point = strchr(text, ',');
-    }
-    if (decimal_point == NULL) {
-        return;
-    }
-
-    char *end = text + strlen(text);
-    while (end > decimal_point + 1 && end[-1] == '0') {
-        *--end = '\0';
-    }
-    if (end == decimal_point + 1) {
-        *decimal_point = '\0';
-    }
-}
+#endif
 
 static void format_compact_size(int64_t size, char *output, size_t capacity)
 {
     static const char *units[] = {"", "K", "M", "G", "T"};
-    double value = (double)size;
+    uint64_t value = size > 0 ? (uint64_t)size : 0;
+    uint64_t divisor = 1;
     size_t unit = 0;
 
-    while (value >= 1024.0 && unit + 1 < sizeof(units) / sizeof(units[0])) {
-        value /= 1024.0;
+    while (value / divisor >= 1024u &&
+           unit + 1u < sizeof(units) / sizeof(units[0])) {
+        divisor *= 1024u;
         ++unit;
     }
 
@@ -1464,18 +1689,17 @@ static void format_compact_size(int64_t size, char *output, size_t capacity)
         return;
     }
 
-    if (value >= 100.0) {
-        snprintf(output, capacity, "%.0f", value);
-    } else if (value >= 10.0) {
-        snprintf(output, capacity, "%.1f", value);
+    uint64_t whole = value / divisor;
+    uint64_t tenth = ((value % divisor) * 10u) / divisor;
+    if (whole >= 100u || tenth == 0) {
+        snprintf(output, capacity, "%" PRIu64 " %s", whole, units[unit]);
     } else {
-        snprintf(output, capacity, "%.2f", value);
-    }
-    trim_fraction_zeros(output);
-
-    size_t length = strlen(output);
-    if (length < capacity) {
-        snprintf(output + length, capacity - length, " %s", units[unit]);
+        snprintf(output,
+                 capacity,
+                 "%" PRIu64 ".%" PRIu64 " %s",
+                 whole,
+                 tenth,
+                 units[unit]);
     }
 }
 
@@ -1911,8 +2135,13 @@ static int draw_command_line(Screen *screen, const App *app, int row, int column
     const Panel *panel = &app->panels[app->active_panel];
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
+#if TINYFM_SHELL_SUPPORT
     char line[PATH_MAX + COMMAND_CAPACITY + 2];
     snprintf(line, sizeof(line), "%s>%s", location, app->command);
+#else
+    char line[PATH_MAX];
+    snprintf(line, sizeof(line), "%s", location);
+#endif
 
     int line_width = utf8_width(line);
     const char *visible = line;
@@ -1925,7 +2154,7 @@ static int draw_command_line(Screen *screen, const App *app, int row, int column
 
 static void draw_small_terminal_message(Screen *screen, int columns, int rows)
 {
-    screen_fill(screen, styled_cell(' ', STYLE_PANEL));
+    screen_clear(screen, ' ', (uint8_t)STYLE_PANEL.foreground, (uint8_t)STYLE_PANEL.background);
     screen_fit_text(screen, 0, 0, "tinyfm", columns, STYLE_PANEL);
 
     char message[128];
@@ -2194,17 +2423,19 @@ static void draw_dialog(Screen *screen,
 
 static bool draw_app(App *app)
 {
+    scratch_reset(&app->scratch);
+
     int columns;
     int rows;
     if (!ensure_screen_size(app, &columns, &rows)) {
         return false;
     }
 
-    screen_fill(&app->screen, styled_cell(' ', STYLE_PANEL));
+    screen_clear(&app->screen, ' ', (uint8_t)STYLE_PANEL.foreground, (uint8_t)STYLE_PANEL.background);
     if (columns < MIN_COLUMNS || rows < MIN_ROWS) {
         draw_small_terminal_message(&app->screen, columns, rows);
         terminal_set_cursor(&app->terminal, 0, 0, false);
-        return terminal_present(&app->terminal, &app->screen);
+        return terminal_present(&app->terminal, &app->screen, &app->scratch);
     }
 
     int left_width = columns / 2;
@@ -2228,7 +2459,11 @@ static bool draw_app(App *app)
 
     int cursor_x = draw_command_line(&app->screen, app, rows - 2, columns);
     int cursor_y = rows - 2;
+#if TINYFM_SHELL_SUPPORT
     bool cursor_visible = cursor_x < columns;
+#else
+    bool cursor_visible = false;
+#endif
 
     draw_key_bar(&app->screen, rows - 1, columns, NULL);
     draw_clock(&app->screen, columns);
@@ -2238,7 +2473,7 @@ static bool draw_app(App *app)
     }
 
     terminal_set_cursor(&app->terminal, cursor_x, cursor_y, cursor_visible);
-    return terminal_present(&app->terminal, &app->screen);
+    return terminal_present(&app->terminal, &app->screen, &app->scratch);
 }
 
 static bool show_panels(App *app)
@@ -2257,6 +2492,7 @@ static void show_user_screen(App *app)
     terminal_enable_raw_input(&app->terminal);
 }
 
+#if TINYFM_SHELL_SUPPORT
 static void launch_selected_file(App *app, Panel *panel, const FileEntry *entry)
 {
     char full_path[PATH_MAX];
@@ -2320,6 +2556,7 @@ static void launch_selected_file(App *app, Panel *panel, const FileEntry *entry)
     }
 #endif
 }
+#endif
 
 static void move_selection(Panel *panel, Key key, int panel_width, int panel_height)
 {
@@ -2382,11 +2619,15 @@ static void move_selection(Panel *panel, Key key, int panel_width, int panel_hei
 
 static void activate_selection(App *app, Panel *panel)
 {
+#if !TINYFM_SHELL_SUPPORT
+    (void)app;
+#endif
     FileEntry *entry = panel_selected_entry(panel);
     if (entry == NULL) {
         return;
     }
 
+#if TINYFM_ZIP_SUPPORT
     if (panel_in_zip(panel)) {
         if (entry->kind == ENTRY_PARENT) {
             panel_zip_go_parent(panel);
@@ -2395,12 +2636,14 @@ static void activate_selection(App *app, Panel *panel)
         }
         return;
     }
+#endif
 
     if (entry->kind == ENTRY_PARENT || entry->kind == ENTRY_DIRECTORY) {
         panel_open_directory(panel, entry->name);
         return;
     }
 
+#if TINYFM_ZIP_SUPPORT
     if (file_is_archive(entry->name)) {
         char archive_path[PATH_MAX];
         if (panel_join_name(panel, entry->name, archive_path, sizeof(archive_path)) &&
@@ -2408,16 +2651,23 @@ static void activate_selection(App *app, Panel *panel)
             return;
         }
     }
+#endif
 
+#if TINYFM_SHELL_SUPPORT
     launch_selected_file(app, panel, entry);
+#else
+    panel_set_status(panel, "File launch is not available in low-memory mode");
+#endif
 }
 
 static void go_to_parent(Panel *panel)
 {
+#if TINYFM_ZIP_SUPPORT
     if (panel_in_zip(panel)) {
         panel_zip_go_parent(panel);
         return;
     }
+#endif
     if (!path_is_root(panel->path)) {
         panel_open_directory(panel, "..");
     }
@@ -2425,10 +2675,12 @@ static void go_to_parent(Panel *panel)
 
 static void refresh_panel(Panel *panel)
 {
+#if TINYFM_ZIP_SUPPORT
     if (panel_in_zip(panel)) {
         panel_reload_zip(panel);
         return;
     }
+#endif
     char current_path[PATH_MAX];
     snprintf(current_path, sizeof(current_path), "%s", panel->path);
     panel_load(panel, current_path);
@@ -2446,62 +2698,48 @@ static void toggle_show_hidden(Panel *panel)
 static void viewer_close(Viewer *viewer)
 {
     bool wrap = viewer->wrap;
+#if !TINYFM_EMBEDDED_PROFILE
     free(viewer->data);
     free(viewer->lines);
+#endif
     memset(viewer, 0, sizeof(*viewer));
     viewer->wrap = wrap;
 }
 
-static bool viewer_open_memory(Viewer *viewer, const char *path, char *data, size_t size)
+static ViewerLine viewer_line_at(const Viewer *viewer, size_t line_index)
 {
-    viewer_close(viewer);
-
-    size_t line_count = 1;
-    for (size_t index = 0; index < size; ++index) {
-        if (data[index] == '\n') {
-            ++line_count;
-        }
+    ViewerLine line = {.text = "", .length = 0};
+    if (line_index >= viewer->line_count) {
+        return line;
     }
 
-    ViewerLine *lines = calloc(line_count, sizeof(*lines));
-    if (lines == NULL) {
-        free(data);
-        return false;
-    }
-
-    size_t line_index = 0;
-    size_t line_start = 0;
-    for (size_t index = 0; index <= size; ++index) {
-        if (index == size || data[index] == '\n') {
-            size_t line_end = index;
-            if (line_end > line_start && data[line_end - 1] == '\r') {
-                --line_end;
+#if !TINYFM_EMBEDDED_PROFILE
+    return viewer->lines[line_index];
+#else
+    size_t current = 0;
+    size_t start = 0;
+    for (size_t index = 0; index <= viewer->byte_size; ++index) {
+        if (index == viewer->byte_size || viewer->data[index] == '\n') {
+            if (current == line_index) {
+                size_t end = index;
+                if (end > start && viewer->data[end - 1u] == '\r') {
+                    --end;
+                }
+                line.text = viewer->data + start;
+                line.length = end - start;
+                return line;
             }
-            lines[line_index].text = data + line_start;
-            lines[line_index].length = line_end - line_start;
-            ++line_index;
-            line_start = index + 1;
+            ++current;
+            start = index + 1u;
         }
     }
-
-    snprintf(viewer->path, sizeof(viewer->path), "%s", path);
-    viewer->data = data;
-    viewer->byte_size = size;
-    viewer->lines = lines;
-    viewer->line_count = line_count;
-    viewer->top_line = 0;
-    viewer->left_column = 0;
-    viewer->open = true;
-    return true;
+    return line;
+#endif
 }
 
 static bool viewer_open(Viewer *viewer, const char *path)
 {
-#ifdef _WIN32
     FILE *file = fopen_utf8(path, "rb");
-#else
-    FILE *file = fopen(path, "rb");
-#endif
     if (file == NULL) {
         return false;
     }
@@ -2522,7 +2760,15 @@ static bool viewer_open(Viewer *viewer, const char *path)
     }
 
     size_t size = (size_t)file_size;
-    char *data = malloc(size + 1);
+#if TINYFM_EMBEDDED_PROFILE
+    if (size > 0 && fread(viewer->data, 1, size, file) != size) {
+        fclose(file);
+        return false;
+    }
+    fclose(file);
+    viewer->data[size] = '\0';
+#else
+    char *data = malloc(size + 1u);
     if (data == NULL) {
         fclose(file);
         return false;
@@ -2534,8 +2780,51 @@ static bool viewer_open(Viewer *viewer, const char *path)
     }
     fclose(file);
     data[size] = '\0';
+#endif
 
-    return viewer_open_memory(viewer, path, data, size);
+#if TINYFM_EMBEDDED_PROFILE
+    const char *content = viewer->data;
+#else
+    const char *content = data;
+#endif
+    size_t line_count = 1;
+    for (size_t index = 0; index < size; ++index) {
+        if (content[index] == '\n') {
+            ++line_count;
+        }
+    }
+
+#if !TINYFM_EMBEDDED_PROFILE
+    ViewerLine *lines = calloc(line_count, sizeof(*lines));
+    if (lines == NULL) {
+        free(data);
+        return false;
+    }
+    size_t line_index = 0;
+    size_t line_start = 0;
+    for (size_t index = 0; index <= size; ++index) {
+        if (index != size && data[index] != '\n') {
+            continue;
+        }
+        size_t line_end = index;
+        if (line_end > line_start && data[line_end - 1u] == '\r') {
+            --line_end;
+        }
+        lines[line_index++] = (ViewerLine){data + line_start, line_end - line_start};
+        line_start = index + 1u;
+    }
+    viewer_close(viewer);
+    viewer->data = data;
+    viewer->lines = lines;
+#endif
+
+    snprintf(viewer->path, sizeof(viewer->path), "%s", path);
+    viewer->byte_size = size;
+    viewer->line_count = line_count;
+    viewer->top_line = 0;
+    viewer->left_column = 0;
+    viewer->open = true;
+    return true;
 }
 
 static int viewer_content_rows(int rows)
@@ -2742,19 +3031,22 @@ static void draw_viewer_status(Screen *screen, const Viewer *viewer, int columns
 
 static bool draw_viewer(App *app)
 {
+    scratch_reset(&app->scratch);
+
     int columns;
     int rows;
     if (!ensure_screen_size(app, &columns, &rows)) {
         return false;
     }
 
-    screen_fill(&app->screen, styled_cell(' ', STYLE_PANEL));
+    screen_clear(&app->screen, ' ', (uint8_t)STYLE_PANEL.foreground, (uint8_t)STYLE_PANEL.background);
     draw_viewer_status(&app->screen, &app->viewer, columns, rows);
 
     int content_rows = viewer_content_rows(rows);
     size_t line_index = app->viewer.top_line;
     for (int row = 1; row <= content_rows && line_index < app->viewer.line_count; ) {
-        const ViewerLine *line = &app->viewer.lines[line_index];
+        ViewerLine line_storage = viewer_line_at(&app->viewer, line_index);
+        const ViewerLine *line = &line_storage;
         if (!app->viewer.wrap) {
             draw_viewer_line(&app->screen, row, columns, line, app->viewer.left_column);
             ++row;
@@ -2774,9 +3066,10 @@ static bool draw_viewer(App *app)
 
     draw_key_bar(&app->screen, rows - 1, columns, &app->viewer);
     terminal_set_cursor(&app->terminal, 0, 0, false);
-    return terminal_present(&app->terminal, &app->screen);
+    return terminal_present(&app->terminal, &app->screen, &app->scratch);
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
 static bool add_directory_size(const char *path, int64_t *total)
 {
     DIR *directory = opendir(path);
@@ -2785,12 +3078,10 @@ static bool add_directory_size(const char *path, int64_t *total)
     }
 
     for (;;) {
-        errno = 0;
         struct dirent *item = readdir(directory);
         if (item == NULL) {
             break;
         }
-
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
             continue;
         }
@@ -2799,12 +3090,10 @@ static bool add_directory_size(const char *path, int64_t *total)
         if (!path_join(child_path, sizeof(child_path), path, item->d_name)) {
             continue;
         }
-
         struct stat metadata;
         if (stat(child_path, &metadata) != 0) {
             continue;
         }
-
         if (S_ISDIR(metadata.st_mode)) {
             (void)add_directory_size(child_path, total);
         } else if (S_ISREG(metadata.st_mode)) {
@@ -2816,18 +3105,12 @@ static bool add_directory_size(const char *path, int64_t *total)
     return true;
 }
 
-static void calculate_selected_directory_size(Panel *panel)
+static void calculate_selected_directory_size(Panel *panel, FileEntry *entry)
 {
-    FileEntry *entry = panel_selected_entry(panel);
-    if (entry == NULL || entry->kind == ENTRY_FILE || panel_in_zip(panel)) {
-        return;
-    }
-
     char full_path[PATH_MAX];
     if (!panel_join_name(panel, entry->name, full_path, sizeof(full_path))) {
         return;
     }
-
     char canonical_path[PATH_MAX];
     if (!canonicalize_path(full_path, canonical_path, sizeof(canonical_path))) {
         panel_set_status(panel, "Cannot open: %s", strerror(errno));
@@ -2839,11 +3122,11 @@ static void calculate_selected_directory_size(Panel *panel)
         panel_set_status(panel, "Cannot count: %s", strerror(errno));
         return;
     }
-
     entry->size = total;
     entry->size_known = true;
     panel->status[0] = '\0';
 }
+#endif
 
 static void view_selected_file(App *app, Panel *panel)
 {
@@ -2853,7 +3136,11 @@ static void view_selected_file(App *app, Panel *panel)
     }
 
     if (entry->kind != ENTRY_FILE) {
-        calculate_selected_directory_size(panel);
+#if TINYFM_EMBEDDED_PROFILE
+        panel_set_status(panel, "Folder size is not available in low-memory mode");
+#else
+        calculate_selected_directory_size(panel, entry);
+#endif
         return;
     }
 
@@ -2901,6 +3188,7 @@ static void handle_viewer_key(App *app, Input input)
     }
 }
 
+#if TINYFM_SHELL_SUPPORT
 static void run_command(App *app)
 {
     Panel *panel = &app->panels[app->active_panel];
@@ -2909,6 +3197,7 @@ static void run_command(App *app)
     }
 
     char work_directory[PATH_MAX];
+#if TINYFM_ZIP_SUPPORT
     if (panel_in_zip(panel)) {
         if (!path_join(work_directory, sizeof(work_directory), panel->zip_path, "..") ||
             !canonicalize_path(work_directory, work_directory, sizeof(work_directory))) {
@@ -2916,8 +3205,11 @@ static void run_command(App *app)
             return;
         }
     } else {
+#endif
         snprintf(work_directory, sizeof(work_directory), "%s", panel->path);
+#if TINYFM_ZIP_SUPPORT
     }
+#endif
 
     char location[PATH_MAX];
     panel_format_location(panel, location, sizeof(location));
@@ -2950,6 +3242,7 @@ static void run_command(App *app)
         terminal_enable_raw_input(&app->terminal);
     }
 }
+#endif
 
 static bool entry_name_is_safe(const char *name)
 {
@@ -2970,7 +3263,7 @@ static bool entry_name_is_safe(const char *name)
     return true;
 }
 
-static bool remove_tree(const char *path)
+static bool remove_entry(const char *path)
 {
     struct stat metadata;
     if (stat(path, &metadata) != 0) {
@@ -2978,13 +3271,12 @@ static bool remove_tree(const char *path)
     }
 
     if (S_ISDIR(metadata.st_mode)) {
+#if !TINYFM_EMBEDDED_PROFILE
         DIR *directory = opendir(path);
         if (directory == NULL) {
             return false;
         }
-
         for (;;) {
-            errno = 0;
             struct dirent *item = readdir(directory);
             if (item == NULL) {
                 break;
@@ -2992,16 +3284,15 @@ static bool remove_tree(const char *path)
             if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
                 continue;
             }
-
             char child_path[PATH_MAX];
             if (!path_join(child_path, sizeof(child_path), path, item->d_name) ||
-                !remove_tree(child_path)) {
+                !remove_entry(child_path)) {
                 closedir(directory);
                 return false;
             }
         }
         closedir(directory);
-
+#endif
 #ifdef _WIN32
         return _rmdir(path) == 0;
 #else
@@ -3116,7 +3407,11 @@ static void dialog_open_change_drive(App *app, int panel_index)
     }
 
     const Panel *panel = &app->panels[panel_index];
+#if TINYFM_ZIP_SUPPORT
     const char *current = panel_in_zip(panel) ? panel->zip_path : panel->path;
+#else
+    const char *current = panel->path;
+#endif
     app->dialog.selected = 0;
 #ifdef _WIN32
     for (int index = 0; index < app->dialog.root_count; ++index) {
@@ -3213,7 +3508,7 @@ static void dialog_confirm_delete(App *app)
     }
 
     size_t selected_index = panel->selected;
-    if (!remove_tree(full_path)) {
+    if (!remove_entry(full_path)) {
         panel_set_status(panel, "Cannot delete: %s", strerror(errno));
         dialog_close(app);
         return;
@@ -3427,33 +3722,48 @@ static void handle_panel_key(App *app, Input input)
             break;
 
         case KEY_ENTER:
+#if TINYFM_SHELL_SUPPORT
             if (app->command[0] != '\0') {
                 run_command(app);
             } else {
                 activate_selection(app, active);
             }
+#else
+            activate_selection(app, active);
+#endif
             break;
 
         case KEY_BACKSPACE:
+#if TINYFM_SHELL_SUPPORT
             if (app->command[0] != '\0') {
                 text_erase_last(app->command);
             } else {
                 go_to_parent(active);
             }
+#else
+            go_to_parent(active);
+#endif
             break;
 
         case KEY_CHAR:
             if (input.alt) {
+#if TINYFM_SHELL_SUPPORT
+                if (input.character == 'h' || input.character == 'H') {
+                    toggle_show_hidden(active);
+                    break;
+                }
+#endif
                 dialog_open(app, DIALOG_FAST_FIND);
                 fast_find_append_char(app, input.character);
                 break;
             }
-            if (app->command[0] == '\0' &&
-                (input.character == 'h' || input.character == 'H')) {
+#if TINYFM_SHELL_SUPPORT
+            text_append_char(app->command, COMMAND_CAPACITY, input.character);
+#else
+            if (input.character == 'h' || input.character == 'H') {
                 toggle_show_hidden(active);
-            } else {
-                text_append_char(app->command, COMMAND_CAPACITY, input.character);
             }
+#endif
             break;
 
         case KEY_REFRESH:
@@ -3473,8 +3783,10 @@ static void handle_panel_key(App *app, Input input)
         case KEY_CTRL_F5:
         case KEY_CTRL_F6:
         case KEY_CTRL_F7:
+#if !TINYFM_EMBEDDED_PROFILE
         case KEY_CTRL_F8:
         case KEY_CTRL_F9:
+#endif
             panel_set_sort_mode(active, sort_mode_for_key(input.key));
             break;
 
@@ -3504,10 +3816,16 @@ static void handle_panel_key(App *app, Input input)
             break;
 
         case KEY_ESCAPE:
+#if TINYFM_SHELL_SUPPORT
             app->command[0] = '\0';
+#endif
             break;
 
         case KEY_F2:
+#if TINYFM_EMBEDDED_PROFILE
+        case KEY_CTRL_F8:
+        case KEY_CTRL_F9:
+#endif
         case KEY_NONE:
             break;
     }
@@ -3536,98 +3854,143 @@ static bool get_current_directory(char *output, size_t capacity)
 #endif
 }
 
-static const char *default_second_panel_path(const char *fallback)
+static const char *default_second_panel_path(const char *fallback,
+                                             char *storage,
+                                             size_t storage_size)
 {
 #ifdef _WIN32
-    static char home_utf8[PATH_MAX];
     const wchar_t *home_wide = _wgetenv(L"USERPROFILE");
-    if (home_wide == NULL || !wide_to_utf8(home_wide, home_utf8, sizeof(home_utf8))) {
+    if (home_wide == NULL || !wide_to_utf8(home_wide, storage, storage_size)) {
         return fallback;
     }
-    return home_utf8[0] != '\0' ? home_utf8 : fallback;
+    return storage[0] != '\0' ? storage : fallback;
 #else
+    (void)storage;
+    (void)storage_size;
     const char *home = getenv("HOME");
     return home != NULL && home[0] != '\0' ? home : fallback;
 #endif
 }
 
-static bool initialize_panel(Panel *panel, const char *path, const char *fallback)
+static bool initialize_panel(Panel *panel,
+                             const char *path,
+                             const char *fallback,
+                             Scratch *scratch)
 {
     memset(panel, 0, sizeof(*panel));
+#if TINYFM_ZIP_SUPPORT
+    panel->scratch = scratch;
+#else
+    (void)scratch;
+#endif
     if (panel_load(panel, path)) {
         return true;
     }
     return strcmp(path, fallback) != 0 && panel_load(panel, fallback);
 }
 
-int main(int argc, char **argv)
+size_t tinyfm_allocation_bytes(void)
 {
-    setlocale(LC_ALL, "");
+#if TINYFM_EMBEDDED_PROFILE
+    return TINYFM_HEAP_BYTES;
+#else
+    return ALIGN_SIZE(sizeof(App), _Alignof(max_align_t)) + MIN_SCRATCH_BYTES;
+#endif
+}
+
+int tinyfm_run(int argc,
+               char **argv,
+               const TinyfmAllocator *allocator,
+               uint8_t *framebuffer)
+{
+    if (allocator == NULL || allocator->allocate == NULL || allocator->release == NULL) {
+        return EXIT_FAILURE;
+    }
+#if TINYFM_DOS_FRAMEBUFFER
+    if (framebuffer == NULL) {
+        return EXIT_FAILURE;
+    }
+#else
+    (void)framebuffer;
+#endif
+
+    size_t allocation_bytes = tinyfm_allocation_bytes();
+    App *app = allocator->allocate(allocator->context, allocation_bytes);
+    if (app == NULL) {
+        fprintf(stderr, "tinyfm: cannot get %zu bytes of RAM\n", allocation_bytes);
+        return EXIT_FAILURE;
+    }
+    memset(app, 0, allocation_bytes);
+    screen_set_framebuffer(&app->screen, framebuffer);
+
+    size_t app_bytes = ALIGN_SIZE(sizeof(*app), _Alignof(max_align_t));
+    scratch_init(&app->scratch,
+                 (unsigned char *)app + app_bytes,
+                 allocation_bytes - app_bytes);
+    app->running = true;
+    int exit_code = EXIT_FAILURE;
+    bool draw_failed = false;
 
     char current_directory[PATH_MAX];
     if (!get_current_directory(current_directory, sizeof(current_directory))) {
         fprintf(stderr, "tinyfm: cannot determine current directory: %s\n", strerror(errno));
-        return EXIT_FAILURE;
+        goto shutdown;
     }
 
+    char second_panel_storage[PATH_MAX];
     const char *left_path = argc > 1 ? argv[1] : current_directory;
-    const char *right_path = argc > 2 ? argv[2] : default_second_panel_path(current_directory);
+    const char *right_path = argc > 2
+                           ? argv[2]
+                           : default_second_panel_path(current_directory,
+                                                       second_panel_storage,
+                                                       sizeof(second_panel_storage));
 
-    App app = {
-        .active_panel = 0,
-        .running = true
-    };
-
-    if (!initialize_panel(&app.panels[0], left_path, current_directory) ||
-        !initialize_panel(&app.panels[1], right_path, current_directory)) {
+    if (!initialize_panel(&app->panels[0], left_path, current_directory, &app->scratch) ||
+        !initialize_panel(&app->panels[1], right_path, current_directory, &app->scratch)) {
         fprintf(stderr, "tinyfm: cannot initialize file panels\n");
-        panel_destroy(&app.panels[0]);
-        panel_destroy(&app.panels[1]);
-        return EXIT_FAILURE;
+        goto shutdown;
     }
 
-    if (!terminal_initialize(&app.terminal)) {
+    if (!terminal_initialize(&app->terminal)) {
         fprintf(stderr, "tinyfm: stdin/stdout must be an interactive terminal\n");
-        panel_destroy(&app.panels[0]);
-        panel_destroy(&app.panels[1]);
-        return EXIT_FAILURE;
+        goto shutdown;
     }
 
-    if (!terminal_enter_ui(&app.terminal)) {
+    if (!terminal_enter_ui(&app->terminal)) {
         fprintf(stderr, "tinyfm: cannot enter terminal UI\n");
-        terminal_shutdown(&app.terminal);
-        panel_destroy(&app.panels[0]);
-        panel_destroy(&app.panels[1]);
-        return EXIT_FAILURE;
+        goto shutdown;
     }
+    exit_code = EXIT_SUCCESS;
 
-    while (app.running) {
-        if (!app.terminal.ui_active) {
+    while (app->running) {
+        if (!app->terminal.ui_active) {
             Input input = terminal_read_input(-1);
             if (input.key == KEY_TOGGLE_USER_SCREEN) {
-                if (show_panels(&app)) {
-                    refresh_panel(&app.panels[app.active_panel]);
+                if (show_panels(app)) {
+                    refresh_panel(&app->panels[app->active_panel]);
                 }
             } else if (input.key == KEY_QUIT || input.key == KEY_F10) {
-                app.running = false;
+                app->running = false;
             }
             continue;
         }
 
-        if (app.viewer.open) {
-            if (!draw_viewer(&app)) {
-                app.running = false;
+        if (app->viewer.open) {
+            if (!draw_viewer(app)) {
+                app->running = false;
+                draw_failed = true;
                 break;
             }
             Input input = terminal_read_input(CLOCK_UPDATE_MS);
             if (input.key != KEY_NONE) {
-                handle_viewer_key(&app, input);
+                handle_viewer_key(app, input);
             }
             continue;
         }
 
-        if (!draw_app(&app)) {
-            app.running = false;
+        if (!draw_app(app)) {
+            app->running = false;
+            draw_failed = true;
             break;
         }
 
@@ -3636,13 +3999,51 @@ int main(int argc, char **argv)
             continue;
         }
 
-        handle_key(&app, input);
+        handle_key(app, input);
     }
 
-    viewer_close(&app.viewer);
-    terminal_shutdown(&app.terminal);
-    screen_destroy(&app.screen);
-    panel_destroy(&app.panels[0]);
-    panel_destroy(&app.panels[1]);
-    return EXIT_SUCCESS;
+shutdown:
+    viewer_close(&app->viewer);
+    terminal_shutdown(&app->terminal);
+    if (draw_failed) {
+        fprintf(stderr, "tinyfm: cannot draw terminal UI\n");
+        exit_code = EXIT_FAILURE;
+    }
+    screen_destroy(&app->screen);
+    panel_destroy(&app->panels[0]);
+    panel_destroy(&app->panels[1]);
+    allocator->release(allocator->context, app);
+    return exit_code;
 }
+
+#ifndef TINYFM_NO_MAIN
+#if TINYFM_DOS_FRAMEBUFFER
+static uint8_t host_framebuffer[TINYFM_FRAMEBUFFER_BYTES];
+#endif
+
+static void *host_allocate(void *context, size_t size)
+{
+    (void)context;
+    return malloc(size);
+}
+
+static void host_release(void *context, void *memory)
+{
+    (void)context;
+    free(memory);
+}
+
+int main(int argc, char **argv)
+{
+    const TinyfmAllocator allocator = {
+        .context = NULL,
+        .allocate = host_allocate,
+        .release = host_release
+    };
+    uint8_t *framebuffer = NULL;
+#if TINYFM_DOS_FRAMEBUFFER
+    framebuffer = host_framebuffer;
+#endif
+    return tinyfm_run(argc, argv, &allocator, framebuffer);
+}
+#endif

@@ -1,28 +1,91 @@
 cmake_minimum_required(VERSION 3.20)
 project(tinyfm LANGUAGES C)
 
-add_executable(tinyfm
+set(TINYFM_PROFILE "embedded" CACHE STRING "Build profile: embedded or desktop")
+set_property(CACHE TINYFM_PROFILE PROPERTY STRINGS embedded desktop)
+if(TINYFM_PROFILE STREQUAL "embedded")
+    set(TINYFM_EMBEDDED_PROFILE ON)
+    set(TINYFM_DOS_FRAMEBUFFER ON)
+    set(_tinyfm_optional_default OFF)
+elseif(TINYFM_PROFILE STREQUAL "desktop")
+    set(TINYFM_EMBEDDED_PROFILE OFF)
+    set(TINYFM_DOS_FRAMEBUFFER OFF)
+    set(_tinyfm_optional_default ON)
+else()
+    message(FATAL_ERROR "TINYFM_PROFILE must be embedded or desktop")
+endif()
+
+option(TINYFM_ZIP_SUPPORT "Open ZIP files as folders" ${_tinyfm_optional_default})
+option(TINYFM_SHELL_SUPPORT "Run commands and open files with the host shell" ${_tinyfm_optional_default})
+option(TINYFM_BUILD_TESTS "Build small host tests" OFF)
+
+message(STATUS "tinyfm profile: ${TINYFM_PROFILE}; DOS framebuffer: ${TINYFM_DOS_FRAMEBUFFER}; ZIP: ${TINYFM_ZIP_SUPPORT}; shell: ${TINYFM_SHELL_SUPPORT}")
+
+set(TINYFM_RAM_BYTES 32768 CACHE STRING "Total tinyfm RAM budget, including stack")
+set(TINYFM_STACK_BYTES 6144 CACHE STRING "Stack part of the RAM budget")
+set(TINYFM_ALLOCATOR_OVERHEAD_BYTES 64 CACHE STRING "Reserved allocator metadata")
+math(EXPR TINYFM_HEAP_BYTES
+    "${TINYFM_RAM_BYTES} - ${TINYFM_STACK_BYTES} - ${TINYFM_ALLOCATOR_OVERHEAD_BYTES}")
+if(TINYFM_HEAP_BYTES LESS_EQUAL 0 OR TINYFM_RAM_BYTES GREATER 32768)
+    message(FATAL_ERROR "tinyfm RAM settings must fit in 32768 bytes")
+endif()
+
+set(TINYFM_SOURCES
     src/main.c
     src/terminal.c
-    src/zip.c
+    src/scratch.c
 )
+if(TINYFM_ZIP_SUPPORT)
+    list(APPEND TINYFM_SOURCES src/zip.c)
+endif()
+if(TINYFM_DOS_FRAMEBUFFER)
+    list(APPEND TINYFM_SOURCES src/dosfb.c)
+endif()
 
-target_include_directories(tinyfm PRIVATE src)
+add_executable(tinyfm ${TINYFM_SOURCES})
+
+function(tinyfm_apply_core_settings target)
+    target_include_directories(${target} PRIVATE src)
+    target_compile_definitions(${target} PRIVATE
+        TINYFM_EMBEDDED_PROFILE=$<BOOL:${TINYFM_EMBEDDED_PROFILE}>
+        TINYFM_RAM_BYTES=${TINYFM_RAM_BYTES}
+        TINYFM_STACK_BYTES=${TINYFM_STACK_BYTES}
+        TINYFM_ALLOCATOR_OVERHEAD_BYTES=${TINYFM_ALLOCATOR_OVERHEAD_BYTES}
+        TINYFM_HEAP_BYTES=${TINYFM_HEAP_BYTES}
+    )
+    if(TINYFM_DOS_FRAMEBUFFER)
+        target_compile_definitions(${target} PRIVATE TINYFM_DOS_FRAMEBUFFER=1)
+    else()
+        target_compile_definitions(${target} PRIVATE TINYFM_DOS_FRAMEBUFFER=0)
+    endif()
+    if(TINYFM_ZIP_SUPPORT)
+        target_compile_definitions(${target} PRIVATE TINYFM_ZIP_SUPPORT=1)
+    else()
+        target_compile_definitions(${target} PRIVATE TINYFM_ZIP_SUPPORT=0)
+    endif()
+    if(TINYFM_SHELL_SUPPORT)
+        target_compile_definitions(${target} PRIVATE TINYFM_SHELL_SUPPORT=1)
+    else()
+        target_compile_definitions(${target} PRIVATE TINYFM_SHELL_SUPPORT=0)
+    endif()
+    target_compile_options(${target} PRIVATE
+        -std=gnu23
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wshadow
+        -Wstrict-prototypes
+        -fstack-usage
+    )
+endfunction()
+
+tinyfm_apply_core_settings(tinyfm)
 
 # CLion/MinGW → GNU; Zig toolchain → Clang.
 if(NOT CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
     message(FATAL_ERROR "tinyfm needs GCC or Zig/Clang with -std=gnu23")
 endif()
-
-target_compile_options(tinyfm PRIVATE
-    -std=gnu23
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wconversion
-    -Wshadow
-    -Wstrict-prototypes
-)
 
 # Size-focused Release / MinSizeRel (Debug keeps -g from the toolchain defaults).
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
@@ -58,6 +121,48 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel"
     endif()
 endif()
 
-if(WIN32)
+if(WIN32 AND TINYFM_SHELL_SUPPORT)
     target_link_libraries(tinyfm PRIVATE shell32)
+endif()
+
+if(TINYFM_BUILD_TESTS)
+    enable_testing()
+    add_executable(lifecycle_test
+        tests/lifecycle_test.c
+        ${TINYFM_SOURCES}
+    )
+    target_compile_definitions(lifecycle_test PRIVATE TINYFM_NO_MAIN=1)
+    tinyfm_apply_core_settings(lifecycle_test)
+    if(WIN32 AND TINYFM_SHELL_SUPPORT)
+        target_link_libraries(lifecycle_test PRIVATE shell32)
+    endif()
+    add_test(NAME releases_app_memory COMMAND lifecycle_test)
+
+    if(TINYFM_ZIP_SUPPORT)
+        file(ARCHIVE_CREATE
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/zip-test.zip"
+            PATHS "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+            FORMAT zip
+        )
+        add_executable(zip_test
+            tests/zip_test.c
+            src/zip.c
+            src/scratch.c
+        )
+        target_include_directories(zip_test PRIVATE src)
+        target_compile_definitions(zip_test PRIVATE
+            TINYFM_EMBEDDED_PROFILE=$<BOOL:${TINYFM_EMBEDDED_PROFILE}>
+        )
+        target_compile_options(zip_test PRIVATE
+            -std=gnu23
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wshadow
+            -Wstrict-prototypes
+        )
+        add_test(NAME zip_bounded_scratch
+                 COMMAND zip_test "${CMAKE_CURRENT_BINARY_DIR}/zip-test.zip")
+    endif()
 endif()

@@ -5,8 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "scratch.h"
+
 #ifndef _WIN32
 #include <termios.h>
+#endif
+
+#ifndef TINYFM_DOS_FRAMEBUFFER
+#define TINYFM_DOS_FRAMEBUFFER 1
 #endif
 
 typedef enum {
@@ -80,7 +86,11 @@ typedef struct {
 } Cell;
 
 typedef struct {
+#if TINYFM_DOS_FRAMEBUFFER
+    uint8_t *framebuffer;
+#else
     Cell *cells;
+#endif
     int width;
     int height;
 } Screen;
@@ -96,32 +106,49 @@ struct Terminal {
 #else
     struct termios original_termios;
 #endif
+#if !TINYFM_DOS_FRAMEBUFFER
     Cell *previous_cells;
     int previous_width;
     int previous_height;
+    bool previous_valid;
+#ifdef _WIN32
+    void *output_cells;
+    size_t output_capacity;
+#endif
+#endif
     int cursor_x;
     int cursor_y;
     bool cursor_visible;
-    bool previous_valid;
     bool initialized;
     bool ui_active;
 };
 
 bool screen_resize(Screen *screen, int width, int height);
+void screen_set_framebuffer(Screen *screen, uint8_t *framebuffer);
 void screen_destroy(Screen *screen);
+void screen_clear(Screen *screen, uint32_t codepoint, uint8_t foreground, uint8_t background);
+void screen_write(Screen *screen,
+                  int x,
+                  int y,
+                  uint32_t codepoint,
+                  uint8_t foreground,
+                  uint8_t background);
+
+#if !TINYFM_DOS_FRAMEBUFFER
 void screen_fill(Screen *screen, Cell cell);
 Cell *screen_cell(Screen *screen, int x, int y);
 const Cell *screen_const_cell(const Screen *screen, int x, int y);
+#endif
 
 bool terminal_initialize(Terminal *terminal);
 void terminal_shutdown(Terminal *terminal);
 bool terminal_enter_ui(Terminal *terminal);
 void terminal_leave_ui(Terminal *terminal);
 void terminal_enable_raw_input(Terminal *terminal);
-void terminal_get_size(const Terminal *terminal, int *columns, int *rows); /* NULL args ok */
+void terminal_get_size(const Terminal *terminal, int *columns, int *rows);
 void terminal_invalidate(Terminal *terminal);
 void terminal_set_cursor(Terminal *terminal, int x, int y, bool visible);
-bool terminal_present(Terminal *terminal, const Screen *screen);
+bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch);
 /* timeout_ms < 0 blocks; >= 0 returns KEY_NONE on timeout. */
 Input terminal_read_input(int timeout_ms);
 

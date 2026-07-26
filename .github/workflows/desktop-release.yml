@@ -1,0 +1,88 @@
+name: Desktop release
+
+"on":
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            id: linux-x86_64
+            packages: gcc
+            cmake_args: -DTINYFM_BUILD_TESTS=ON
+          - name: Windows x86_64
+            id: windows-x86_64
+            packages: gcc-mingw-w64-x86-64
+            cmake_args: -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc
+
+    steps:
+      - name: Get source
+        uses: actions/checkout@v4
+
+      - name: Get build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build zip ${{ matrix.packages }}
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build/${{ matrix.id }} -G Ninja
+          -DCMAKE_BUILD_TYPE=MinSizeRel
+          -DTINYFM_PROFILE=desktop
+          ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build/${{ matrix.id }}
+
+      - name: Test Linux build
+        if: matrix.id == 'linux-x86_64'
+        run: ctest --test-dir build/${{ matrix.id }} --output-on-failure
+
+      - name: Pack Linux build
+        if: matrix.id == 'linux-x86_64'
+        run: tar -czf tinyfm-linux-x86_64.tar.gz -C build/${{ matrix.id }} tinyfm
+
+      - name: Pack Windows build
+        if: matrix.id == 'windows-x86_64'
+        run: zip -j tinyfm-windows-x86_64.zip build/${{ matrix.id }}/tinyfm.exe
+
+      - name: Save package
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyfm-${{ matrix.id }}
+          path: tinyfm-${{ matrix.id }}.*
+          if-no-files-found: error
+
+  release:
+    name: Create release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tinyfm-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: build-${{ github.run_number }}
+        run: >-
+          gh release create "$RELEASE_TAG" dist/*
+          --repo "$GITHUB_REPOSITORY"
+          --target "$GITHUB_SHA"
+          --title "tinyfm desktop build ${{ github.run_number }}"
+          --generate-notes
+          --latest

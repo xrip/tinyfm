@@ -1,21 +1,41 @@
 # tinyfm
 
-Two-panel terminal file manager in GNU C23, in the spirit of FAR Manager.
+Two-panel GNU C23 file manager with two build profiles.
 
-The UI is an in-memory cell grid. Only changed cells are flushed:
+| Profile | Display | Memory and features |
+|---|---|---|
+| `embedded` | Fixed 80x30 DOS framebuffer | 32 KiB contract, fixed panel and viewer stores, optional ZIP, no shell by default |
+| `desktop` | Full terminal window | Dynamic panels and screen grids, 4 KiB paths, 8 MiB viewer, ZIP and shell on by default |
 
-- **Windows:** `WriteConsoleOutputW`
-- **Linux:** ANSI cursor updates (no full-screen clear each key)
+The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outside the 32 KiB contract.
 
 ## Features
 
 - Two panels, FAR-like double frames and status footer
-- Navigation, command line, FAR Default Highlighting by type
-- ZIP as folders (browse only, no extract)
-- F3 viewer (wrap with F2)
-- F7 make folder, F8 delete, quit confirm
-- Fast Find (`Alt`+char), panel sort (`Ctrl+F3`…`F9`)
-- Alt+F1 / Alt+F2 change drive (Windows), `H` toggle hidden, Ctrl+R refresh, Ctrl+O user screen
+- Navigation and FAR Default Highlighting by type
+- Optional ZIP folders and host shell support, both off by default
+- F3 viewer (wrap with F2; files up to 3 KiB)
+- F7 make folder, F8 delete file or empty folder, quit confirm
+- Fast Find (`Alt`+char), panel sort (`Ctrl+F3`…`F7`)
+- Alt+F1 / Alt+F2 change drive (Windows), hidden-file toggle (`H` embedded, `Alt+H` desktop), Ctrl+R refresh, Ctrl+O user screen
+
+## Embedded RAM contract
+
+- Total RAM is 32,768 bytes: 26,560-byte dynamic app block + 6,144-byte stack reserve + 64-byte allocator reserve.
+- App state and scratch share the one dynamic block. A compile-time check keeps at least 9,600 scratch bytes free.
+- `tinyfm_run()` gets allocator callbacks and the external framebuffer. Shutdown uses one cleanup path and returns the full app block.
+- Each embedded panel has at most 64 entries and a 2 KiB name store. Embedded paths have a 192-byte limit. Longer listings show `Listing truncated`.
+- Folder-size scans and recursive delete are not present because their stack use is not bounded.
+
+The 64-byte allocator reserve is a platform contract. Set `TINYFM_ALLOCATOR_OVERHEAD_BYTES` to the real target allocator cost. Stack reports are made with `-fstack-usage`; check them with the target compiler.
+
+Desktop mode is not under the 32 KiB contract. Its panels, viewer, current screen, prior screen, and native output grid use dynamic memory. They are all released at shutdown.
+
+## Embedded host boundary
+
+Include `src/tinyfm.h`, provide `TinyfmAllocator`, and pass a writable `TINYFM_FRAMEBUFFER_BYTES` buffer to `tinyfm_run()`. The call returns after the manager closes and releases its app block. The framebuffer remains owned by the host.
+
+The present terminal and filesystem backends are for Windows and Linux. An RP2040 build still needs target input, display-present, and filesystem adapters; these APIs depend on the selected SDK and filesystem library.
 
 ## Build
 
@@ -26,9 +46,35 @@ Needs CMake ≥ 3.20, Ninja (or Make), and either:
 
 ### CLion
 
-Use the default MinGW toolchain profile (`cmake-build-minsizerel`). No Zig required.
+Use the default MinGW toolchain profile (`cmake-build-minsizerel`). Set `TINYFM_PROFILE` to `embedded` or `desktop`. No Zig is required.
 
 For Zig profiles: **Settings → Build → CMake** and enable preset `zig-windows` or `zig-linux` (from `CMakePresets.json`). Zig must be on `PATH`.
+
+### Windows (host / MinGW)
+
+```powershell
+cmake -S . -B build/lowmem-minsizerel -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel
+cmake --build build/lowmem-minsizerel
+```
+
+Build the full desktop profile:
+
+```powershell
+cmake --preset desktop-windows
+cmake --build --preset desktop-windows
+```
+
+Build the embedded Windows host check with `zig-windows`. ZIP and shell may still be changed with `TINYFM_ZIP_SUPPORT` and `TINYFM_SHELL_SUPPORT`; their defaults are off for `embedded` and on for `desktop`.
+
+ZIP uses a small random-read interface; the parser does not open files itself. Embedded ZIP data is bounded by the scratch arena and omits dates. Desktop ZIP lists and names are dynamic and keep dates. Shell processes are outside the embedded RAM contract.
+
+For the lifecycle and ZIP checks:
+
+```powershell
+cmake -S . -B build/tests -G Ninja -DTINYFM_BUILD_TESTS=ON -DTINYFM_ZIP_SUPPORT=ON
+cmake --build build/tests
+ctest --test-dir build/tests --output-on-failure
+```
 
 ### Windows (Zig)
 
@@ -62,13 +108,17 @@ cmake -S . -B build/x86_64-linux-gnu-minsizerel -G Ninja \
 cmake --build build/x86_64-linux-gnu-minsizerel
 ```
 
+### Automatic desktop releases
+
+Every push to `master` starts a GCC desktop build for Linux x86_64 and Windows x86_64. After both builds pass, GitHub Actions makes a `build-<run-number>` release with `tinyfm-linux-x86_64.tar.gz` and `tinyfm-windows-x86_64.zip`.
+
 Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 
 ## Run
 
 ```sh
-./build/x86_64-linux-gnu-minsizerel/tinyfm [left-directory] [right-directory]
-# Windows: build\x86_64-windows-gnu-minsizerel\tinyfm.exe
+./build/lowmem-minsizerel/tinyfm [left-directory] [right-directory]
+# Windows: build\lowmem-minsizerel\tinyfm.exe
 ```
 
 ## Keys
@@ -77,16 +127,18 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 |-----|--------|
 | Arrows / Home / End / PgUp / PgDn | Move selection |
 | Tab | Switch panel |
-| Enter | Open dir / enter ZIP / launch file |
-| Backspace | Parent directory (or edit command line) |
-| Esc | Clear command line |
-| F3 | View file (on a folder: calculate size) |
+| Enter | Open folder; enter ZIP or launch file when enabled |
+| Text + Enter | Desktop: run a shell command in the active folder |
+| Backspace | Parent directory |
+| Esc | Close a dialog |
+| F3 | View file |
 | F2 | Viewer: wrap on/off |
 | F7 / F8 | Make folder / delete |
 | F10 / Q / Ctrl+C | Quit |
-| Ctrl+F3…F9 | Sort (name, ext, time, size, unsorted, ctime, atime) |
-| Alt+char | Fast Find |
+| Ctrl+F3…F7 | Sort (name, ext, time, size, unsorted) |
+| Ctrl+F8 / Ctrl+F9 | Desktop: sort by creation / access time |
+| Alt+char | Fast Find (`Alt+H` is the desktop hidden-file key) |
 | Alt+F1 / Alt+F2 | Change drive (left / right panel) |
 | Ctrl+R | Refresh |
 | Ctrl+O | User screen |
-| H | Toggle hidden files |
+| H / Alt+H | Toggle hidden files in embedded / desktop profile |
