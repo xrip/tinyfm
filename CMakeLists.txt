@@ -21,13 +21,15 @@ option(TINYFM_BUILD_TESTS "Build small host tests" OFF)
 
 message(STATUS "tinyfm profile: ${TINYFM_PROFILE}; DOS framebuffer: ${TINYFM_DOS_FRAMEBUFFER}; ZIP: ${TINYFM_ZIP_SUPPORT}; shell: ${TINYFM_SHELL_SUPPORT}")
 
-set(TINYFM_RAM_BYTES 32768 CACHE STRING "Total tinyfm RAM budget, including stack")
-set(TINYFM_STACK_BYTES 6144 CACHE STRING "Stack part of the RAM budget")
-set(TINYFM_ALLOCATOR_OVERHEAD_BYTES 64 CACHE STRING "Reserved allocator metadata")
-math(EXPR TINYFM_HEAP_BYTES
-    "${TINYFM_RAM_BYTES} - ${TINYFM_STACK_BYTES} - ${TINYFM_ALLOCATOR_OVERHEAD_BYTES}")
-if(TINYFM_HEAP_BYTES LESS_EQUAL 0 OR TINYFM_RAM_BYTES GREATER 32768)
-    message(FATAL_ERROR "tinyfm RAM settings must fit in 32768 bytes")
+if(TINYFM_EMBEDDED_PROFILE)
+    set(TINYFM_RAM_BYTES 32768 CACHE STRING "Total tinyfm RAM budget, including stack")
+    set(TINYFM_STACK_BYTES 6144 CACHE STRING "Stack part of the RAM budget")
+    set(TINYFM_ALLOCATOR_OVERHEAD_BYTES 64 CACHE STRING "Reserved allocator metadata")
+    math(EXPR TINYFM_HEAP_BYTES
+        "${TINYFM_RAM_BYTES} - ${TINYFM_STACK_BYTES} - ${TINYFM_ALLOCATOR_OVERHEAD_BYTES}")
+    if(TINYFM_HEAP_BYTES LESS_EQUAL 0 OR TINYFM_RAM_BYTES GREATER 32768)
+        message(FATAL_ERROR "tinyfm RAM settings must fit in 32768 bytes")
+    endif()
 endif()
 
 set(TINYFM_SOURCES
@@ -44,15 +46,31 @@ endif()
 
 add_executable(tinyfm ${TINYFM_SOURCES})
 
+function(tinyfm_apply_compile_options target)
+    target_compile_options(${target} PRIVATE
+        -std=gnu2x
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wshadow
+        -Wstrict-prototypes
+    )
+endfunction()
+
 function(tinyfm_apply_core_settings target)
     target_include_directories(${target} PRIVATE src)
     target_compile_definitions(${target} PRIVATE
         TINYFM_EMBEDDED_PROFILE=$<BOOL:${TINYFM_EMBEDDED_PROFILE}>
-        TINYFM_RAM_BYTES=${TINYFM_RAM_BYTES}
-        TINYFM_STACK_BYTES=${TINYFM_STACK_BYTES}
-        TINYFM_ALLOCATOR_OVERHEAD_BYTES=${TINYFM_ALLOCATOR_OVERHEAD_BYTES}
-        TINYFM_HEAP_BYTES=${TINYFM_HEAP_BYTES}
     )
+    if(TINYFM_EMBEDDED_PROFILE)
+        target_compile_definitions(${target} PRIVATE
+            TINYFM_RAM_BYTES=${TINYFM_RAM_BYTES}
+            TINYFM_STACK_BYTES=${TINYFM_STACK_BYTES}
+            TINYFM_ALLOCATOR_OVERHEAD_BYTES=${TINYFM_ALLOCATOR_OVERHEAD_BYTES}
+            TINYFM_HEAP_BYTES=${TINYFM_HEAP_BYTES}
+        )
+    endif()
     if(TINYFM_DOS_FRAMEBUFFER)
         target_compile_definitions(${target} PRIVATE TINYFM_DOS_FRAMEBUFFER=1)
     else()
@@ -68,16 +86,8 @@ function(tinyfm_apply_core_settings target)
     else()
         target_compile_definitions(${target} PRIVATE TINYFM_SHELL_SUPPORT=0)
     endif()
-    target_compile_options(${target} PRIVATE
-        -std=gnu2x
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wconversion
-        -Wshadow
-        -Wstrict-prototypes
-        -fstack-usage
-    )
+    tinyfm_apply_compile_options(${target})
+    target_compile_options(${target} PRIVATE -fstack-usage)
 endfunction()
 
 tinyfm_apply_core_settings(tinyfm)
@@ -153,15 +163,7 @@ if(TINYFM_BUILD_TESTS)
         target_compile_definitions(zip_test PRIVATE
             TINYFM_EMBEDDED_PROFILE=$<BOOL:${TINYFM_EMBEDDED_PROFILE}>
         )
-        target_compile_options(zip_test PRIVATE
-            -std=gnu2x
-            -Wall
-            -Wextra
-            -Wpedantic
-            -Wconversion
-            -Wshadow
-            -Wstrict-prototypes
-        )
+        tinyfm_apply_compile_options(zip_test)
         add_test(NAME zip_bounded_scratch
                  COMMAND zip_test "${CMAKE_CURRENT_BINARY_DIR}/zip-test.zip")
     endif()

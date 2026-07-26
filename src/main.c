@@ -683,6 +683,13 @@ static bool panel_in_zip(const Panel *panel)
 }
 
 #if TINYFM_ZIP_SUPPORT
+static bool file_is_zip(const char *name)
+{
+    return name_has_extension(name, ".zip");
+}
+#endif
+
+#if TINYFM_ZIP_SUPPORT
 static void panel_clear_zip(Panel *panel)
 {
     panel->zip_path[0] = '\0';
@@ -1466,23 +1473,23 @@ static bool panel_reload_zip(Panel *panel)
         .size = (uint32_t)file_size,
         .read_at = host_zip_read_at
     };
-    ZipArchive zip;
-    bool opened = zip_open(&zip, &reader, panel->scratch);
+    ZipArchive archive;
+    bool archive_opened = zip_open(&archive, &reader, panel->scratch);
     fclose(file);
-    if (!opened) {
+    if (!archive_opened) {
         scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Cannot open zip: %s", strerror(errno));
         return false;
     }
 
     ZipListing listing;
-    if (!zip_list_directory(&zip, panel->zip_prefix, &listing, panel->scratch)) {
-        zip_close(&zip);
+    if (!zip_list_directory(&archive, panel->zip_prefix, &listing, panel->scratch)) {
+        zip_close(&archive);
         scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Cannot read zip: %s", strerror(errno));
         return false;
     }
-    zip_close(&zip);
+    zip_close(&archive);
 
     char selected_name[PATH_MAX] = "";
     if (panel->entry_count > 0 && panel->selected < panel->entry_count &&
@@ -2644,7 +2651,7 @@ static void activate_selection(App *app, Panel *panel)
     }
 
 #if TINYFM_ZIP_SUPPORT
-    if (file_is_archive(entry->name)) {
+    if (file_is_zip(entry->name)) {
         char archive_path[PATH_MAX];
         if (panel_join_name(panel, entry->name, archive_path, sizeof(archive_path)) &&
             panel_enter_zip(panel, archive_path)) {
@@ -3898,8 +3905,8 @@ size_t tinyfm_allocation_bytes(void)
 #endif
 }
 
-int tinyfm_run(int argc,
-               char **argv,
+int tinyfm_run(int argument_count,
+               char **arguments,
                const TinyfmAllocator *allocator,
                uint8_t *framebuffer)
 {
@@ -3938,9 +3945,9 @@ int tinyfm_run(int argc,
     }
 
     char second_panel_storage[PATH_MAX];
-    const char *left_path = argc > 1 ? argv[1] : current_directory;
-    const char *right_path = argc > 2
-                           ? argv[2]
+    const char *left_path = argument_count > 1 ? arguments[1] : current_directory;
+    const char *right_path = argument_count > 2
+                           ? arguments[2]
                            : default_second_panel_path(current_directory,
                                                        second_panel_storage,
                                                        sizeof(second_panel_storage));

@@ -13,6 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !TINYFM_DOS_FRAMEBUFFER
+static size_t screen_cell_index(const Screen *screen, int x, int y)
+{
+    return (size_t)y * (size_t)screen->width + (size_t)x;
+}
+#endif
+
 bool screen_resize(Screen *screen, int width, int height)
 {
     if (width <= 0 || height <= 0) {
@@ -89,7 +96,7 @@ void screen_write(Screen *screen,
               dosfb_from_unicode(codepoint == 0 ? (uint32_t)' ' : codepoint),
               dosfb_attribute(foreground, background));
 #else
-    screen->cells[(size_t)y * (size_t)screen->width + (size_t)x] = (Cell){
+    screen->cells[screen_cell_index(screen, x, y)] = (Cell){
         .codepoint = codepoint,
         .foreground = foreground,
         .background = background
@@ -127,27 +134,6 @@ void screen_clear(Screen *screen, uint32_t codepoint, uint8_t foreground, uint8_
 }
 
 #if !TINYFM_DOS_FRAMEBUFFER
-void screen_fill(Screen *screen, Cell cell)
-{
-    screen_clear(screen, cell.codepoint, cell.foreground, cell.background);
-}
-
-Cell *screen_cell(Screen *screen, int x, int y)
-{
-    if (x < 0 || y < 0 || x >= screen->width || y >= screen->height) {
-        return NULL;
-    }
-    return &screen->cells[(size_t)y * (size_t)screen->width + (size_t)x];
-}
-
-const Cell *screen_const_cell(const Screen *screen, int x, int y)
-{
-    if (x < 0 || y < 0 || x >= screen->width || y >= screen->height) {
-        return NULL;
-    }
-    return &screen->cells[(size_t)y * (size_t)screen->width + (size_t)x];
-}
-
 static bool cells_equal(Cell left, Cell right)
 {
     return left.codepoint == right.codepoint &&
@@ -182,7 +168,7 @@ static bool find_changed_run(const Terminal *terminal,
     int right = screen->width - 1;
 
     while (left < screen->width) {
-        Cell current = *screen_const_cell(screen, left, row);
+        Cell current = screen->cells[screen_cell_index(screen, left, row)];
         Cell previous = terminal->previous_cells[(size_t)row * (size_t)screen->width + (size_t)left];
         if (!cells_equal(current, previous)) {
             break;
@@ -194,7 +180,7 @@ static bool find_changed_run(const Terminal *terminal,
     }
 
     while (right > left) {
-        Cell current = *screen_const_cell(screen, right, row);
+        Cell current = screen->cells[screen_cell_index(screen, right, row)];
         Cell previous = terminal->previous_cells[(size_t)row * (size_t)screen->width + (size_t)right];
         if (!cells_equal(current, previous)) {
             break;
@@ -202,11 +188,14 @@ static bool find_changed_run(const Terminal *terminal,
         --right;
     }
 
-    if (left > 0 && screen_const_cell(screen, left, row)->codepoint == CELL_WIDE_CONTINUATION) {
+    if (left > 0 &&
+        screen->cells[screen_cell_index(screen, left, row)].codepoint ==
+            CELL_WIDE_CONTINUATION) {
         --left;
     }
     if (right + 1 < screen->width &&
-        screen_const_cell(screen, right + 1, row)->codepoint == CELL_WIDE_CONTINUATION) {
+        screen->cells[screen_cell_index(screen, right + 1, row)].codepoint ==
+            CELL_WIDE_CONTINUATION) {
         ++right;
     }
 
@@ -216,7 +205,7 @@ static bool find_changed_run(const Terminal *terminal,
 }
 #endif
 
-void terminal_invalidate(Terminal *terminal)
+static void terminal_invalidate(Terminal *terminal)
 {
 #if TINYFM_DOS_FRAMEBUFFER
     (void)terminal;
@@ -525,10 +514,10 @@ bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch
 #endif
 
 #if TINYFM_DOS_FRAMEBUFFER
-    const uint8_t *fb = screen->framebuffer;
+    const uint8_t *framebuffer = screen->framebuffer;
     for (size_t index = 0; index < count; ++index) {
-        uint8_t character = fb[index * 2u];
-        uint8_t attribute = fb[index * 2u + 1u];
+        uint8_t character = framebuffer[index * 2u];
+        uint8_t attribute = framebuffer[index * 2u + 1u];
         uint32_t codepoint = dosfb_cp437_to_unicode(character);
         output[index].Char.UnicodeChar =
             codepoint > 0xffffu ? L'?' : (WCHAR)codepoint;
@@ -1035,7 +1024,7 @@ bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch
             uint8_t background = (uint8_t)((cell[1] >> 4u) & 0x0fu);
             uint32_t codepoint = dosfb_cp437_to_unicode(cell[0]);
 #else
-            Cell cell = *screen_const_cell(screen, column, row);
+            Cell cell = screen->cells[screen_cell_index(screen, column, row)];
             if (cell.codepoint == CELL_WIDE_CONTINUATION) {
                 continue;
             }

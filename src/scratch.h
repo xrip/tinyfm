@@ -17,6 +17,5 @@ ScratchMark scratch_mark(const Scratch *scratch);
 void scratch_rewind(Scratch *scratch, ScratchMark mark);
 void *scratch_alloc(Scratch *scratch, size_t size);
 size_t scratch_used(const Scratch *scratch);
-size_t scratch_remaining(const Scratch *scratch);
 
 #endif

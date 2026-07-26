@@ -13,8 +13,8 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 
 - Two panels, FAR-like double frames and status footer
 - Navigation and FAR Default Highlighting by type
-- Optional ZIP folders and host shell support, both off by default
-- F3 viewer (wrap with F2; files up to 3 KiB)
+- ZIP folders and host shell support (off by default in embedded, on in desktop)
+- F3 viewer (wrap with F2; files up to 3 KiB embedded or 8 MiB desktop)
 - F7 make folder, F8 delete file or empty folder, quit confirm
 - Fast Find (`Alt`+char), panel sort (`Ctrl+F3`…`F7`)
 - Alt+F1 / Alt+F2 change drive (Windows), hidden-file toggle (`H` embedded, `Alt+H` desktop), Ctrl+R refresh, Ctrl+O user screen

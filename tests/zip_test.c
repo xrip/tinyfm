@@ -66,12 +66,16 @@ int main(int argument_count, char **arguments)
     ZipListing listing;
     if (!zip_list_directory(&archive, "", &listing, &scratch)) {
         perror("zip_list_directory");
-        return 1;
-    }
-    if (listing.count == 0 || scratch_used(&scratch) > sizeof(memory) ||
-        reader_state.read_count == 0 || reader_state.largest_read > 8192u) {
+        zip_close(&archive);
         return 1;
     }
 
-    return 0;
+    bool valid = listing.count > 0 &&
+                 scratch_used(&scratch) <= sizeof(memory) &&
+                 reader_state.read_count > 0 &&
+                 reader_state.largest_read <= 8192u;
+    zip_listing_free(&listing);
+    zip_close(&archive);
+
+    return valid ? 0 : 1;
 }

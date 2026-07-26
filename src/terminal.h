@@ -134,19 +134,12 @@ void screen_write(Screen *screen,
                   uint8_t foreground,
                   uint8_t background);
 
-#if !TINYFM_DOS_FRAMEBUFFER
-void screen_fill(Screen *screen, Cell cell);
-Cell *screen_cell(Screen *screen, int x, int y);
-const Cell *screen_const_cell(const Screen *screen, int x, int y);
-#endif
-
 bool terminal_initialize(Terminal *terminal);
 void terminal_shutdown(Terminal *terminal);
 bool terminal_enter_ui(Terminal *terminal);
 void terminal_leave_ui(Terminal *terminal);
 void terminal_enable_raw_input(Terminal *terminal);
 void terminal_get_size(const Terminal *terminal, int *columns, int *rows);
-void terminal_invalidate(Terminal *terminal);
 void terminal_set_cursor(Terminal *terminal, int x, int y, bool visible);
 bool terminal_present(Terminal *terminal, const Screen *screen, Scratch *scratch);
 /* timeout_ms < 0 blocks; >= 0 returns KEY_NONE on timeout. */

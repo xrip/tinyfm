@@ -8,10 +8,15 @@
 #include <string.h>
 
 #define ZIP_EOCD_SIGNATURE 0x06054b50u
-#define ZIP_CD_SIGNATURE 0x02014b50u
+#define ZIP_CENTRAL_DIRECTORY_SIGNATURE 0x02014b50u
+#define ZIP_EOCD_BYTES 22u
+#define ZIP_MAX_COMMENT_BYTES 65535u
+#define ZIP_CENTRAL_DIRECTORY_HEADER_BYTES 46u
 #if TINYFM_EMBEDDED_PROFILE
 #define ZIP_MAX_ENTRIES 64u
-#define ZIP_MAX_CD_BYTES (4u * 1024u)
+#define ZIP_MAX_CENTRAL_DIRECTORY_BYTES (4u * 1024u)
+#else
+#define ZIP_INITIAL_CAPACITY 32u
 #endif
 #define ZIP_EOCD_CHUNK 8192u
 
@@ -44,17 +49,17 @@ static time_t dos_date_time_to_time_t(uint16_t dos_date, uint16_t dos_time)
 }
 #endif
 
-static bool read_eocd(const ZipReader *reader,
-                      uint32_t *cd_offset,
-                      uint32_t *cd_size,
-                      Scratch *scratch)
+static bool find_central_directory(const ZipReader *reader,
+                                   uint32_t *central_directory_offset,
+                                   uint32_t *central_directory_size,
+                                   Scratch *scratch)
 {
-    if (reader->size < 22u) {
+    if (reader->size < ZIP_EOCD_BYTES) {
         return false;
     }
 
-    uint32_t search_start = reader->size > 22u + 65535u
-                          ? reader->size - (22u + 65535u)
+    uint32_t search_start = reader->size > ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES
+                          ? reader->size - (ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES)
                           : 0u;
     ScratchMark mark = scratch_mark(scratch);
     uint8_t *buffer = scratch_alloc(scratch, ZIP_EOCD_CHUNK);
@@ -73,7 +78,7 @@ static bool read_eocd(const ZipReader *reader,
             chunk_start = search_start;
         }
         size_t chunk_size = (size_t)(position - chunk_start);
-        if (chunk_size < 22) {
+        if (chunk_size < ZIP_EOCD_BYTES) {
             break;
         }
 
@@ -82,10 +87,10 @@ static bool read_eocd(const ZipReader *reader,
             return false;
         }
 
-        for (size_t index = chunk_size - 22;; --index) {
+        for (size_t index = chunk_size - ZIP_EOCD_BYTES;; --index) {
             if (read_u32(buffer + index) == ZIP_EOCD_SIGNATURE) {
-                *cd_size = read_u32(buffer + index + 12);
-                *cd_offset = read_u32(buffer + index + 16);
+                *central_directory_size = read_u32(buffer + index + 12);
+                *central_directory_offset = read_u32(buffer + index + 16);
                 found = true;
                 break;
             }
@@ -95,7 +100,7 @@ static bool read_eocd(const ZipReader *reader,
         }
 
         /* Overlap so a signature spanning chunks is not missed. */
-        position = chunk_start + 21;
+        position = chunk_start + ZIP_EOCD_BYTES - 1u;
         if (position <= search_start) {
             break;
         }
@@ -121,16 +126,20 @@ bool zip_open(ZipArchive *zip, const ZipReader *reader, Scratch *scratch)
         return false;
     }
 
-    uint32_t cd_offset = 0;
-    uint32_t cd_size = 0;
-    if (!read_eocd(reader, &cd_offset, &cd_size, scratch) ||
-        cd_size == 0 ||
+    uint32_t central_directory_offset = 0;
+    uint32_t central_directory_size = 0;
+    if (!find_central_directory(reader,
+                                &central_directory_offset,
+                                &central_directory_size,
+                                scratch) ||
+        central_directory_size == 0 ||
 #if TINYFM_EMBEDDED_PROFILE
-        cd_size > ZIP_MAX_CD_BYTES ||
+        central_directory_size > ZIP_MAX_CENTRAL_DIRECTORY_BYTES ||
 #endif
-        cd_offset > reader->size || cd_size > reader->size - cd_offset) {
+        central_directory_offset > reader->size ||
+        central_directory_size > reader->size - central_directory_offset) {
 #if TINYFM_EMBEDDED_PROFILE
-        errno = cd_size > ZIP_MAX_CD_BYTES ? EFBIG : EINVAL;
+        errno = central_directory_size > ZIP_MAX_CENTRAL_DIRECTORY_BYTES ? EFBIG : EINVAL;
 #else
         errno = EINVAL;
 #endif
@@ -138,18 +147,18 @@ bool zip_open(ZipArchive *zip, const ZipReader *reader, Scratch *scratch)
     }
 
 #if TINYFM_EMBEDDED_PROFILE
-    uint8_t *central_directory = scratch_alloc(scratch, cd_size);
+    uint8_t *central_directory = scratch_alloc(scratch, central_directory_size);
 #else
-    uint8_t *central_directory = malloc(cd_size);
+    uint8_t *central_directory = malloc(central_directory_size);
 #endif
     if (central_directory == NULL) {
         return false;
     }
 
     if (!reader->read_at(reader->context,
-                         cd_offset,
+                         central_directory_offset,
                          central_directory,
-                         cd_size)) {
+                         central_directory_size)) {
 #if !TINYFM_EMBEDDED_PROFILE
         free(central_directory);
 #endif
@@ -157,7 +166,7 @@ bool zip_open(ZipArchive *zip, const ZipReader *reader, Scratch *scratch)
     }
 
     zip->central_directory = central_directory;
-    zip->central_directory_size = cd_size;
+    zip->central_directory_size = central_directory_size;
     return true;
 }
 
@@ -205,13 +214,23 @@ static bool listing_add(ZipListing *listing,
     ZipEntry *entry = &listing->entries[listing->count];
 #else
     (void)scratch;
-    ZipEntry *entries = realloc(listing->entries,
-                                (listing->count + 1u) * sizeof(*entries));
-    if (entries == NULL) {
-        return false;
+    if (listing->count == listing->capacity) {
+        size_t capacity = listing->capacity == 0
+                        ? ZIP_INITIAL_CAPACITY
+                        : listing->capacity * 2u;
+        if (capacity < listing->capacity ||
+            capacity > SIZE_MAX / sizeof(*listing->entries)) {
+            return false;
+        }
+        ZipEntry *entries = realloc(listing->entries,
+                                    capacity * sizeof(*entries));
+        if (entries == NULL) {
+            return false;
+        }
+        listing->entries = entries;
+        listing->capacity = capacity;
     }
-    listing->entries = entries;
-    ZipEntry *entry = &entries[listing->count];
+    ZipEntry *entry = &listing->entries[listing->count];
 #endif
     size_t name_length = strlen(name);
 #if TINYFM_EMBEDDED_PROFILE
@@ -255,8 +274,8 @@ bool zip_list_directory(const ZipArchive *zip,
     const uint8_t *cursor = zip->central_directory;
     const uint8_t *end = cursor + zip->central_directory_size;
 
-    while (cursor + 46 <= end) {
-        if (read_u32(cursor) != ZIP_CD_SIGNATURE) {
+    while ((size_t)(end - cursor) >= ZIP_CENTRAL_DIRECTORY_HEADER_BYTES) {
+        if (read_u32(cursor) != ZIP_CENTRAL_DIRECTORY_SIGNATURE) {
             zip_listing_free(listing);
             errno = EINVAL;
             return false;
@@ -270,7 +289,7 @@ bool zip_list_directory(const ZipArchive *zip,
         uint16_t name_length = read_u16(cursor + 28);
         uint16_t extra_length = read_u16(cursor + 30);
         uint16_t comment_length = read_u16(cursor + 32);
-        const uint8_t *name_bytes = cursor + 46;
+        const uint8_t *name_bytes = cursor + ZIP_CENTRAL_DIRECTORY_HEADER_BYTES;
         size_t record_bytes = (size_t)name_length +
                               (size_t)extra_length +
                               (size_t)comment_length;
@@ -304,7 +323,7 @@ bool zip_list_directory(const ZipArchive *zip,
 
         cursor = name_bytes + record_bytes;
 
-        bool ok = true;
+        bool entry_added = true;
         if ((prefix_length == 0 || strncmp(full_name, prefix, prefix_length) == 0) &&
             full_name[prefix_length] != '\0') {
             char *rest = full_name + prefix_length;
@@ -316,31 +335,31 @@ bool zip_list_directory(const ZipArchive *zip,
                 size_t folder_length = (size_t)(slash - rest);
                 if (folder_length > 0) {
                     *slash = '\0';
-                    ok = listing_add(listing,
-                                     rest,
-                                     true,
-                                     0,
+                    entry_added = listing_add(listing,
+                                              rest,
+                                              true,
+                                              0,
 #if !TINYFM_EMBEDDED_PROFILE
-                                     modified_at,
+                                              modified_at,
 #endif
-                                     scratch);
+                                              scratch);
                 }
             } else {
-                ok = listing_add(listing,
-                                 rest,
-                                 false,
-                                 uncompressed_size,
+                entry_added = listing_add(listing,
+                                          rest,
+                                          false,
+                                          uncompressed_size,
 #if !TINYFM_EMBEDDED_PROFILE
-                                 modified_at,
+                                          modified_at,
 #endif
-                                 scratch);
+                                          scratch);
             }
         }
 
 #if !TINYFM_EMBEDDED_PROFILE
         free(full_name);
 #endif
-        if (!ok) {
+        if (!entry_added) {
             zip_listing_free(listing);
             return false;
         }

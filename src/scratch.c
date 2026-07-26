@@ -46,8 +46,3 @@ size_t scratch_used(const Scratch *scratch)
 {
     return scratch->used;
 }
-
-size_t scratch_remaining(const Scratch *scratch)
-{
-    return scratch->capacity - scratch->used;
-}
