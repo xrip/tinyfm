@@ -18,8 +18,8 @@ jobs:
         include:
           - name: Linux x86_64
             id: linux-x86_64
-            packages: gcc
-            cmake_args: -DTINYFM_BUILD_TESTS=ON
+            packages: gcc musl-tools
+            cmake_args: -DCMAKE_C_COMPILER=musl-gcc -DCMAKE_EXE_LINKER_FLAGS=-static -DTINYFM_BUILD_TESTS=ON
           - name: Windows x86_64
             id: windows-x86_64
             packages: gcc-mingw-w64-x86-64
@@ -47,6 +47,10 @@ jobs:
       - name: Test Linux build
         if: matrix.id == 'linux-x86_64'
         run: ctest --test-dir build/${{ matrix.id }} --output-on-failure
+
+      - name: Check static Linux build
+        if: matrix.id == 'linux-x86_64'
+        run: file build/${{ matrix.id }}/tinyfm | grep --quiet 'statically linked'
 
       - name: Pack Linux build
         if: matrix.id == 'linux-x86_64'

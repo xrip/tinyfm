@@ -110,7 +110,7 @@ cmake --build build/x86_64-linux-gnu-minsizerel
 
 ### Automatic desktop releases
 
-Every push to `master` starts a GCC desktop build for Linux x86_64 and Windows x86_64. After both builds pass, GitHub Actions makes a `build-<run-number>` release with `tinyfm-linux-x86_64.tar.gz` and `tinyfm-windows-x86_64.zip`.
+Every push to `master` starts a GCC desktop build for Linux x86_64 and Windows x86_64. After both builds pass, GitHub Actions makes a `build-<run-number>` release with `tinyfm-linux-x86_64.tar.gz` and `tinyfm-windows-x86_64.zip`. The Linux file is statically linked with musl and does not need glibc.
 
 Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 
