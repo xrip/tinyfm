@@ -84,6 +84,19 @@ FILE *fopen_utf8(const char *path, const char *mode)
     }
     return _wfopen(wide_path, wide_mode);
 }
+
+/* Plain stat() reads the path in the ANSI code page, so it cannot see a name
+ * with letters outside it. Every path here is UTF-8, so go through the wide
+ * call instead. */
+static bool stat_utf8(const char *path, struct _stat64 *metadata)
+{
+    wchar_t wide_path[PATH_MAX];
+    if (!utf8_to_wide(path, wide_path, PATH_MAX)) {
+        errno = ENOENT;
+        return false;
+    }
+    return _wstat64(wide_path, metadata) == 0;
+}
 #else
 FILE *fopen_utf8(const char *path, const char *mode)
 {
@@ -105,8 +118,13 @@ const char *path_base_name(const char *path)
 
 bool path_exists(const char *path)
 {
+#ifdef _WIN32
+    struct _stat64 metadata;
+    return stat_utf8(path, &metadata);
+#else
     struct stat metadata;
     return stat(path, &metadata) == 0;
+#endif
 }
 
 
@@ -121,10 +139,17 @@ bool file_seek(FILE *file, uint64_t offset)
 
 bool file_size_of(const char *path, uint64_t *size_out)
 {
+#ifdef _WIN32
+    struct _stat64 metadata;
+    if (!stat_utf8(path, &metadata)) {
+        return false;
+    }
+#else
     struct stat metadata;
     if (stat(path, &metadata) != 0) {
         return false;
     }
+#endif
     if (metadata.st_size < 0) {
         errno = EIO;
         return false;
