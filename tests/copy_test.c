@@ -268,6 +268,72 @@ static void test_directory_move(const char *base)
     fixture_close(&fixture);
 }
 
+static void rename_to(Fixture *fixture, const char *name)
+{
+    dialog_open_rename(&fixture->app, &fixture->app.panels[0]);
+    snprintf(fixture->app.dialog.text, sizeof(fixture->app.dialog.text), "%s", name);
+    dialog_confirm_rename(&fixture->app);
+}
+
+/* FAR's Shift+F6 renames where the entry stands. */
+static void test_rename(const char *base)
+{
+    Fixture fixture;
+    char before[PATH_MAX];
+    char after[PATH_MAX];
+    char other[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(before, fixture.source_directory, "a.txt");
+    join(after, fixture.source_directory, "b.txt");
+    join(other, fixture.source_directory, "taken.txt");
+    write_text_file(before, "A");
+    write_text_file(other, "TAKEN");
+    fixture_load(&fixture);
+
+    Panel *panel = &fixture.app.panels[0];
+    panel_select_name(panel, "a.txt");
+    rename_to(&fixture, "b.txt");
+    check(file_has_text(after, "A"), "the entry takes the new name");
+    check(!path_is_file(before), "the old name is gone");
+    check(strcmp(panel->entries[panel->selected].name, "b.txt") == 0,
+          "the cursor follows the renamed entry");
+
+    /* A rename must never quietly replace another entry. */
+    panel_select_name(panel, "b.txt");
+    rename_to(&fixture, "taken.txt");
+    check(file_has_text(other, "TAKEN"), "a rename onto an existing name is refused");
+    check(path_is_file(after), "the refused rename leaves the entry alone");
+    check(panel->status[0] != '\0', "the refused rename says why");
+
+    /* A name that would leave the directory is not a name. */
+    panel_select_name(panel, "b.txt");
+    rename_to(&fixture, "../escaped.txt");
+    check(path_is_file(after), "a name with a separator is refused");
+
+    fixture_close(&fixture);
+}
+
+static void test_rename_directory(const char *base)
+{
+    Fixture fixture;
+    char tree[PATH_MAX];
+    char renamed[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    make_tree(&fixture, tree);
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "tree");
+    rename_to(&fixture, "branch");
+
+    snprintf(renamed, sizeof(renamed), "%s/branch/level/leaf.txt",
+             fixture.source_directory);
+    check(file_has_text(renamed, "leaf"), "a folder renames with everything in it");
+
+    fixture_close(&fixture);
+}
+
 /* A tree deeper than the stack budget allows must be refused, not walked.
  * Embedded only: the desktop cap sits far past what a host path allows, so
  * the tree cannot be built there to begin with. */
@@ -585,6 +651,8 @@ int main(int argument_count, char **arguments)
     test_overwrite_yes(base);
     test_directory_copy(base);
     test_directory_move(base);
+    test_rename(base);
+    test_rename_directory(base);
     test_copy_into_itself_is_refused(base);
     test_target_panel_and_status(base);
 #if TINYFM_EMBEDDED_PROFILE

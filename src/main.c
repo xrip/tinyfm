@@ -197,6 +197,7 @@ typedef struct {
 typedef enum {
     DIALOG_NONE = 0,
     DIALOG_MAKE_FOLDER,
+    DIALOG_RENAME,
     DIALOG_DELETE,
     DIALOG_COPY,
     DIALOG_MOVE,
@@ -2353,7 +2354,7 @@ static void format_transfer_prompt(const App *app,
  * always use the other panel, which keeps a whole path out of RAM. */
 static bool dialog_takes_text(DialogKind kind)
 {
-    if (kind == DIALOG_MAKE_FOLDER) {
+    if (kind == DIALOG_MAKE_FOLDER || kind == DIALOG_RENAME) {
         return true;
     }
 #if TINYFM_EMBEDDED_PROFILE
@@ -2531,6 +2532,11 @@ static void draw_dialog(Screen *screen,
             title = "Make folder";
             prompt = "Create the folder";
             hint = "Enter - Create   Esc - Cancel";
+            break;
+        case DIALOG_RENAME:
+            title = "Rename";
+            prompt = "New name";
+            hint = "Enter - Rename   Esc - Cancel";
             break;
         case DIALOG_DELETE:
             title = "Delete";
@@ -3687,6 +3693,22 @@ static bool copy_entry(char *source, char *destination)
     return copy_tree(source, destination, 0);
 }
 
+/* A rename must never overwrite. Windows refuses for us, and still allows a
+ * change of letter case on the same file; POSIX rename would replace the
+ * target without a word, so look first. */
+static bool rename_entry(const char *source, const char *destination)
+{
+#ifdef _WIN32
+    return MoveFileExA(source, destination, 0) != 0;
+#else
+    if (path_exists(destination)) {
+        errno = EEXIST;
+        return false;
+    }
+    return rename(source, destination) == 0;
+#endif
+}
+
 static bool move_entry(char *source, char *destination)
 {
 #ifdef _WIN32
@@ -3895,6 +3917,61 @@ static void dialog_confirm_make_folder(App *app)
     dialog_close(app);
     refresh_panels_at_path(app, panel->path);
     panel_select_name(panel, created_name);
+}
+
+/* FAR's Shift+F6: rename the entry under the cursor where it stands. */
+static void dialog_open_rename(App *app, Panel *panel)
+{
+    if (panel_in_zip(panel)) {
+        panel_set_status(panel, "Read-only inside zip");
+        return;
+    }
+
+    FileEntry *entry = panel_selected_entry(panel);
+    if (entry == NULL || entry->kind == ENTRY_PARENT) {
+        panel_set_status(panel, "Nothing to rename");
+        return;
+    }
+
+    dialog_open(app, DIALOG_RENAME);
+    snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", entry->name);
+}
+
+static void dialog_confirm_rename(App *app)
+{
+    Panel *panel = &app->panels[app->active_panel];
+    FileEntry *entry = panel_selected_entry(panel);
+
+    /* A name only, so the entry cannot leave the directory it is shown in. */
+    if (entry == NULL || entry->kind == ENTRY_PARENT ||
+        !entry_name_is_safe(app->dialog.text)) {
+        panel_set_status(panel, "Invalid name");
+        dialog_close(app);
+        return;
+    }
+
+    char new_name[DIALOG_TEXT_CAPACITY];
+    snprintf(new_name, sizeof(new_name), "%s", app->dialog.text);
+    if (strcmp(entry->name, new_name) == 0) {
+        dialog_close(app);
+        return;
+    }
+
+    char source[PATH_MAX];
+    char destination[PATH_MAX];
+    if (!panel_join_name(panel, entry->name, source, sizeof(source)) ||
+        !panel_join_name(panel, new_name, destination, sizeof(destination))) {
+        dialog_close(app);
+        return;
+    }
+
+    dialog_close(app);
+    if (!rename_entry(source, destination)) {
+        panel_set_status(panel, "Cannot rename: %s", strerror(errno));
+        return;
+    }
+    refresh_panels_at_path(app, panel->path);
+    panel_select_name(panel, new_name);
 }
 
 static void dialog_confirm_delete(App *app)
@@ -4309,6 +4386,9 @@ static void handle_dialog_key(App *app, Input input)
                 case DIALOG_MAKE_FOLDER:
                     dialog_confirm_make_folder(app);
                     break;
+                case DIALOG_RENAME:
+                    dialog_confirm_rename(app);
+                    break;
                 case DIALOG_DELETE:
                     dialog_confirm_delete(app);
                     break;
@@ -4458,6 +4538,10 @@ static void handle_panel_key(App *app, Input input)
 
         case KEY_F6:
             dialog_open_copy_move(app, DIALOG_MOVE);
+            break;
+
+        case KEY_SHIFT_F6:
+            dialog_open_rename(app, active);
             break;
 
         case KEY_CTRL_F3:

@@ -45,6 +45,7 @@ typedef enum {
     KEY_ALT_F2,
     KEY_F5,
     KEY_F6,
+    KEY_SHIFT_F6,
     KEY_MARK,
     KEY_MARK_ALL,
     KEY_UNMARK_ALL,

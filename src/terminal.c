@@ -612,6 +612,7 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
     const DWORD control = event->dwControlKeyState;
     const bool alt = (control & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
     const bool ctrl = (control & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+    const bool shift = (control & SHIFT_PRESSED) != 0;
     const WORD vk = event->wVirtualKeyCode;
     WCHAR unicode = event->uChar.UnicodeChar;
 
@@ -643,6 +644,11 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
             case 'R': input.key = KEY_REFRESH; return input;
             default: break;
         }
+    }
+
+    if (shift && !ctrl && !alt && vk == VK_F6) {
+        input.key = KEY_SHIFT_F6;
+        return input;
     }
 
     switch (vk) {
@@ -1227,6 +1233,12 @@ static void read_escape_sequence(Input *input)
                     case 12: input->key = KEY_ALT_F2; return;
                     default: return;
                 }
+            }
+            /* Only Shift+F6 is bound; other shifted keys keep falling
+             * through to the plain key below. */
+            if (modifier == 2 && number == 17) {
+                input->key = KEY_SHIFT_F6;
+                return;
             }
             if (modifier == 5) {
                 switch (number) {

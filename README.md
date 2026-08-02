@@ -15,7 +15,7 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 - Navigation and FAR Default Highlighting by type
 - ZIP folders and host shell support (off by default in embedded, on in desktop)
 - F3 viewer (wrap with F2; files up to 3 KiB embedded or 8 MiB desktop)
-- F5 copy / F6 move between panels, F7 make folder, F8 delete
+- F5 copy / F6 move between panels, Shift+F6 rename, F7 make folder, F8 delete
 - Folders are copied and moved whole, one file at a time
 - Mark entries with `Insert`; mark all with grey `+`, clear with grey `-` (desktop)
 - Copy, move, and delete act on all marked files when any are marked (desktop)
@@ -147,6 +147,7 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | F3 | View file |
 | F2 | Viewer: wrap on/off |
 | F5 / F6 | Copy / move to the other panel (desktop can edit the target) |
+| Shift+F6 | Rename the entry in place |
 | Insert | Desktop: mark / unmark the entry, then step down |
 | grey `+` / grey `-` | Desktop: mark / unmark all entries |
 | F7 / F8 | Make folder / delete |
