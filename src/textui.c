@@ -27,52 +27,76 @@ const Style STYLE_DIALOG = {COLOR_BLACK, COLOR_LIGHT_GRAY};
 const Style STYLE_DIALOG_TITLE = {COLOR_BRIGHT_YELLOW, COLOR_LIGHT_GRAY};
 const Style STYLE_DIALOG_FIELD = {COLOR_WHITE, COLOR_BLACK};
 
-uint32_t utf8_decode(const char **cursor)
+static uint32_t decode_utf8_bytes(const unsigned char *bytes,
+                                  size_t length,
+                                  size_t *consumed)
 {
-    const unsigned char *text = (const unsigned char *)*cursor;
-    uint32_t codepoint = 0xfffdu;
-    size_t length = 1;
+    if (length == 0) {
+        *consumed = 0;
+        return 0;
+    }
 
-    if (text[0] < 0x80u) {
-        codepoint = text[0];
-    } else if ((text[0] & 0xe0u) == 0xc0u &&
-               text[1] != 0 && (text[1] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x1fu) << 6u) |
-                    (uint32_t)(text[1] & 0x3fu);
-        length = 2;
+    uint32_t codepoint = 0xfffdu;
+    size_t used = 1;
+
+    if (bytes[0] < 0x80u) {
+        codepoint = bytes[0];
+    } else if ((bytes[0] & 0xe0u) == 0xc0u && length >= 2u &&
+               (bytes[1] & 0xc0u) == 0x80u) {
+        codepoint = ((uint32_t)(bytes[0] & 0x1fu) << 6u) |
+                    (uint32_t)(bytes[1] & 0x3fu);
+        used = 2;
         if (codepoint < 0x80u) {
             codepoint = 0xfffdu;
-            length = 1;
+            used = 1;
         }
-    } else if ((text[0] & 0xf0u) == 0xe0u &&
-               text[1] != 0 && text[2] != 0 &&
-               (text[1] & 0xc0u) == 0x80u &&
-               (text[2] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x0fu) << 12u) |
-                    ((uint32_t)(text[1] & 0x3fu) << 6u) |
-                    (uint32_t)(text[2] & 0x3fu);
-        length = 3;
+    } else if ((bytes[0] & 0xf0u) == 0xe0u && length >= 3u &&
+               (bytes[1] & 0xc0u) == 0x80u &&
+               (bytes[2] & 0xc0u) == 0x80u) {
+        codepoint = ((uint32_t)(bytes[0] & 0x0fu) << 12u) |
+                    ((uint32_t)(bytes[1] & 0x3fu) << 6u) |
+                    (uint32_t)(bytes[2] & 0x3fu);
+        used = 3;
         if (codepoint < 0x800u || (codepoint >= 0xd800u && codepoint <= 0xdfffu)) {
             codepoint = 0xfffdu;
-            length = 1;
+            used = 1;
         }
-    } else if ((text[0] & 0xf8u) == 0xf0u &&
-               text[1] != 0 && text[2] != 0 && text[3] != 0 &&
-               (text[1] & 0xc0u) == 0x80u &&
-               (text[2] & 0xc0u) == 0x80u &&
-               (text[3] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x07u) << 18u) |
-                    ((uint32_t)(text[1] & 0x3fu) << 12u) |
-                    ((uint32_t)(text[2] & 0x3fu) << 6u) |
-                    (uint32_t)(text[3] & 0x3fu);
-        length = 4;
+    } else if ((bytes[0] & 0xf8u) == 0xf0u && length >= 4u &&
+               (bytes[1] & 0xc0u) == 0x80u &&
+               (bytes[2] & 0xc0u) == 0x80u &&
+               (bytes[3] & 0xc0u) == 0x80u) {
+        codepoint = ((uint32_t)(bytes[0] & 0x07u) << 18u) |
+                    ((uint32_t)(bytes[1] & 0x3fu) << 12u) |
+                    ((uint32_t)(bytes[2] & 0x3fu) << 6u) |
+                    (uint32_t)(bytes[3] & 0x3fu);
+        used = 4;
         if (codepoint < 0x10000u || codepoint > 0x10ffffu) {
             codepoint = 0xfffdu;
-            length = 1;
+            used = 1;
         }
     }
 
-    *cursor += length;
+    *consumed = used;
+    return codepoint;
+}
+
+uint32_t utf8_decode(const char **cursor)
+{
+    size_t consumed = 0;
+    uint32_t codepoint = decode_utf8_bytes((const unsigned char *)*cursor,
+                                           SIZE_MAX,
+                                           &consumed);
+    *cursor += consumed;
+    return codepoint;
+}
+
+uint32_t utf8_decode_bytes(const char *text, size_t length, size_t *consumed)
+{
+    size_t used = 0;
+    uint32_t codepoint = decode_utf8_bytes((const unsigned char *)text, length, &used);
+    if (consumed != NULL) {
+        *consumed = used;
+    }
     return codepoint;
 }
 
@@ -219,6 +243,26 @@ int screen_draw_text(Screen *screen,
         used += screen_put_codepoint(screen, x + used, y, codepoint, style);
     }
     return used;
+}
+
+int screen_draw_text_field(Screen *screen,
+                           int x,
+                           int y,
+                           const char *text,
+                           int width,
+                           Style style)
+{
+    if (width <= 0) {
+        return 0;
+    }
+
+    screen_fill_rect(screen, x, y, width, 1, ' ', style);
+    int text_width = utf8_width(text);
+    const char *visible = text;
+    if (text_width >= width) {
+        visible = utf8_skip_columns(text, text_width - width + 1);
+    }
+    return screen_draw_text(screen, x, y, visible, width, style);
 }
 
 void screen_fit_text(Screen *screen,

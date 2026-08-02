@@ -40,6 +40,7 @@ extern const Style STYLE_DIALOG_TITLE;
 extern const Style STYLE_DIALOG_FIELD;
 
 uint32_t utf8_decode(const char **cursor);
+uint32_t utf8_decode_bytes(const char *text, size_t length, size_t *consumed);
 int unicode_width(uint32_t codepoint);
 const char *utf8_skip_columns(const char *text, int columns_to_skip);
 void text_append_char(char *buffer, size_t capacity, char character);
@@ -55,6 +56,12 @@ void screen_fill_rect(Screen *screen,
                       Style style);
 int screen_put_codepoint(Screen *screen, int x, int y, uint32_t codepoint, Style style);
 int screen_draw_text(Screen *screen, int x, int y, const char *text, int width_limit, Style style);
+int screen_draw_text_field(Screen *screen,
+                           int x,
+                           int y,
+                           const char *text,
+                           int width,
+                           Style style);
 void screen_fit_text(Screen *screen, int x, int y, const char *text, int width, Style style);
 void screen_repeat(Screen *screen, int x, int y, int count, uint32_t codepoint, Style style);
 

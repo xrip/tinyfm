@@ -272,7 +272,7 @@ static uint32_t viewer_next_codepoint(Viewer *viewer, uint64_t *offset, bool *en
         return 0;
     }
 
-    char bytes[5] = {(char)first, 0, 0, 0, 0};
+    char bytes[4] = {(char)first, 0, 0, 0};
     size_t length = 1;
     if ((first & 0xe0) == 0xc0) {
         length = 2;
@@ -281,18 +281,19 @@ static uint32_t viewer_next_codepoint(Viewer *viewer, uint64_t *offset, bool *en
     } else if ((first & 0xf8) == 0xf0) {
         length = 4;
     }
-    for (size_t index = 1; index < length; ++index) {
-        int byte = viewer_byte_at(viewer, *offset + index);
-        if (byte < 0 || (byte & 0xc0) != 0x80) {
-            length = 1;
+
+    size_t available = 1;
+    while (available < length && *offset + available < viewer->file_size) {
+        int byte = viewer_byte_at(viewer, *offset + available);
+        if (byte < 0) {
             break;
         }
-        bytes[index] = (char)byte;
+        bytes[available++] = (char)byte;
     }
 
-    const char *cursor = bytes;
-    uint32_t codepoint = utf8_decode(&cursor);
-    *offset += (uint64_t)(cursor - bytes);
+    size_t consumed = 0;
+    uint32_t codepoint = utf8_decode_bytes(bytes, available, &consumed);
+    *offset += (uint64_t)consumed;
     return codepoint;
 }
 
@@ -389,6 +390,14 @@ static size_t line_codepoint_width(uint32_t codepoint)
     return width > 0 ? (size_t)width : 1u;
 }
 
+static size_t line_advance_width(size_t visual_column, uint32_t codepoint)
+{
+    if (codepoint == '\t') {
+        return (visual_column + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
+    }
+    return visual_column + line_codepoint_width(codepoint);
+}
+
 static size_t line_display_width(LineReader reader)
 {
     size_t width = 0;
@@ -398,11 +407,7 @@ static size_t line_display_width(LineReader reader)
         if (end_of_line) {
             return width;
         }
-        if (codepoint == '\t') {
-            width = (width + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
-            continue;
-        }
-        width += line_codepoint_width(codepoint);
+        width = line_advance_width(width, codepoint);
     }
 }
 
@@ -430,11 +435,7 @@ static size_t viewer_column_at(Viewer *viewer, uint64_t line_start, uint64_t tar
         if (end_of_line) {
             break;
         }
-        if (codepoint == '\t') {
-            width = (width + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
-        } else {
-            width += line_codepoint_width(codepoint);
-        }
+        width = line_advance_width(width, codepoint);
     }
     return width;
 }
@@ -463,7 +464,7 @@ static void draw_viewer_line(Screen *screen,
 
         if (codepoint == '\t') {
             Style style = viewer_match_byte(viewer, byte_offset) ? STYLE_SELECTED : STYLE_PANEL;
-            size_t tab_stop = (visual_column + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
+            size_t tab_stop = line_advance_width(visual_column, codepoint);
             while (visual_column < tab_stop && x < columns) {
                 if (visual_column >= left_column) {
                     screen_put_codepoint(screen, x++, row, ' ', style);
@@ -558,13 +559,11 @@ static size_t line_visual_to_byte(const char *text, size_t length, size_t target
         if (end_of_line) {
             return start;
         }
-        size_t advance = codepoint == '\t'
-                           ? (width + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH - width
-                           : line_codepoint_width(codepoint);
-        if (width + advance > target_col) {
+        size_t next_width = line_advance_width(width, codepoint);
+        if (next_width > target_col) {
             return start;
         }
-        width += advance;
+        width = next_width;
     }
 }
 
@@ -1625,11 +1624,7 @@ static uint64_t viewer_byte_at_column(Viewer *viewer, uint64_t line_start, size_
         if (end_of_line) {
             break;
         }
-        if (codepoint == '\t') {
-            visual = (visual + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
-        } else {
-            visual += line_codepoint_width(codepoint);
-        }
+        visual = line_advance_width(visual, codepoint);
     }
     return reader.viewer != NULL
              ? reader.offset
@@ -1662,9 +1657,6 @@ static uint64_t viewer_screen_bottom(Viewer *viewer, int columns, int rows)
             return viewer->file_size;
         }
         position = next;
-    }
-    if (viewer_positions_equal(viewer_next_wrapped_row(viewer, position, columns), position)) {
-        return viewer->file_size;
     }
     return viewer_byte_at_column(viewer, position.line, position.column);
 }
@@ -1814,14 +1806,13 @@ static void viewer_draw_search_dialog(Screen *screen,
     int field_width = dialog_width - 4;
 
     draw_dialog_frame(screen, x, y, dialog_width, 5, "Search");
-    screen_fill_rect(screen, x + 2, y + 1, field_width, 1, ' ', STYLE_DIALOG_FIELD);
 
-    const char *text = viewer->search_pattern;
-    int text_width = utf8_width(text);
-    if (text_width >= field_width) {
-        text = utf8_skip_columns(text, text_width - field_width + 1);
-    }
-    int drawn = screen_draw_text(screen, x + 2, y + 1, text, field_width, STYLE_DIALOG_FIELD);
+    int drawn = screen_draw_text_field(screen,
+                                       x + 2,
+                                       y + 1,
+                                       viewer->search_pattern,
+                                       field_width,
+                                       STYLE_DIALOG_FIELD);
     if (viewer->search_failed) {
         screen_fit_text(screen, x + 2, y + 2, "Not found", field_width, STYLE_DIALOG);
     }

@@ -827,6 +827,36 @@ static bool fast_find_append_char(App *app, char character)
     return true;
 }
 
+static bool panel_add_parent(Panel *panel,
+                             time_t modified_at
+#if !TINYFM_EMBEDDED_PROFILE
+                             , time_t created_at, time_t accessed_at
+#endif
+)
+{
+    FileEntry parent = {
+        .name = panel_intern_name(panel, ".."),
+        .kind = ENTRY_PARENT,
+        .size = 0,
+        .modified_at = modified_at,
+#if !TINYFM_EMBEDDED_PROFILE
+        .created_at = created_at,
+        .accessed_at = accessed_at,
+#endif
+        .size_known = false,
+        .executable = false,
+        .hidden = false,
+        .system_file = false
+    };
+    if (parent.name == NULL || !panel_add_entry(panel, parent)) {
+#if !TINYFM_EMBEDDED_PROFILE
+        free(parent.name);
+#endif
+        return false;
+    }
+    return true;
+}
+
 static bool panel_load(Panel *panel, const char *requested_path)
 {
     char canonical_path[PATH_MAX];
@@ -906,24 +936,12 @@ static bool panel_load(Panel *panel, const char *requested_path)
 #endif
         }
 
-        FileEntry parent = {
-            .name = panel_intern_name(panel, ".."),
-            .kind = ENTRY_PARENT,
-            .size = 0,
-            .modified_at = parent_modified_at,
+        if (!panel_add_parent(panel,
+                              parent_modified_at
 #if !TINYFM_EMBEDDED_PROFILE
-            .created_at = parent_created_at,
-            .accessed_at = parent_accessed_at,
+                              , parent_created_at, parent_accessed_at
 #endif
-            .size_known = false,
-            .executable = false,
-            .hidden = false,
-            .system_file = false
-        };
-        if (parent.name == NULL || !panel_add_entry(panel, parent)) {
-#if !TINYFM_EMBEDDED_PROFILE
-            free(parent.name);
-#endif
+                              )) {
 #ifndef _WIN32
             closedir(directory);
 #endif
@@ -1257,24 +1275,11 @@ static bool panel_reload_zip(Panel *panel)
     panel_clear_entries(panel);
     snprintf(panel->path, sizeof(panel->path), "%s", panel->zip_path);
 
-    FileEntry parent = {
-        .name = panel_intern_name(panel, ".."),
-        .kind = ENTRY_PARENT,
-        .size = 0,
-        .modified_at = 0,
+    if (!panel_add_parent(panel, 0
 #if !TINYFM_EMBEDDED_PROFILE
-        .created_at = 0,
-        .accessed_at = 0,
+                          , 0, 0
 #endif
-        .size_known = false,
-        .executable = false,
-        .hidden = false,
-        .system_file = false
-    };
-    if (parent.name == NULL || !panel_add_entry(panel, parent)) {
-#if !TINYFM_EMBEDDED_PROFILE
-        free(parent.name);
-#endif
+                          )) {
         zip_listing_free(&listing);
         scratch_rewind(panel->scratch, mark);
         panel_set_status(panel, "Out of memory");
@@ -2038,20 +2043,12 @@ static void draw_fast_find_dialog(Screen *screen,
 
     int field_x = x + 2;
     int field_y = y + 1;
-    screen_fill_rect(screen, field_x, field_y, FAST_FIND_FIELD_WIDTH, 1, ' ', STYLE_DIALOG_FIELD);
-
-    const char *text = app->dialog.text;
-    int text_width = utf8_width(text);
-    const char *visible = text;
-    if (text_width >= FAST_FIND_FIELD_WIDTH) {
-        visible = utf8_skip_columns(visible, text_width - FAST_FIND_FIELD_WIDTH + 1);
-    }
-    int drawn = screen_draw_text(screen,
-                                 field_x,
-                                 field_y,
-                                 visible,
-                                 FAST_FIND_FIELD_WIDTH,
-                                 STYLE_DIALOG_FIELD);
+    int drawn = screen_draw_text_field(screen,
+                                       field_x,
+                                       field_y,
+                                       app->dialog.text,
+                                       FAST_FIND_FIELD_WIDTH,
+                                       STYLE_DIALOG_FIELD);
     if (drawn < FAST_FIND_FIELD_WIDTH) {
         *cursor_x = field_x + drawn;
         *cursor_y = field_y;
@@ -2168,16 +2165,12 @@ static void draw_dialog(Screen *screen,
         int field_width = inner_width - 2;
         int field_x = x + 2;
         int field_y = y + 3;
-        screen_fill_rect(screen, field_x, field_y, field_width, 1, ' ', STYLE_DIALOG_FIELD);
-
-        const char *text = app->dialog.text;
-        int text_width = utf8_width(text);
-        const char *visible = text;
-        if (text_width >= field_width) {
-            visible = utf8_skip_columns(visible, text_width - field_width + 1);
-        }
-
-        int drawn = screen_draw_text(screen, field_x, field_y, visible, field_width, STYLE_DIALOG_FIELD);
+        int drawn = screen_draw_text_field(screen,
+                                           field_x,
+                                           field_y,
+                                           app->dialog.text,
+                                           field_width,
+                                           STYLE_DIALOG_FIELD);
         if (drawn < field_width) {
             *cursor_x = field_x + drawn;
             *cursor_y = field_y;
