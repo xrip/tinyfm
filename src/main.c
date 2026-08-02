@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -117,6 +118,7 @@ typedef struct {
     bool executable;
     bool hidden;
     bool system_file;
+    bool marked;
 } FileEntry;
 
 #if !TINYFM_EMBEDDED_PROFILE
@@ -189,6 +191,9 @@ typedef enum {
     DIALOG_NONE = 0,
     DIALOG_MAKE_FOLDER,
     DIALOG_DELETE,
+    DIALOG_COPY,
+    DIALOG_MOVE,
+    DIALOG_OVERWRITE,
     DIALOG_QUIT,
     DIALOG_CHANGE_DRIVE,
     DIALOG_FAST_FIND
@@ -203,6 +208,17 @@ typedef struct {
     int selected;
 } Dialog;
 
+#if !TINYFM_EMBEDDED_PROFILE
+typedef struct {
+    bool move;
+    size_t index;
+    size_t marked_count;
+    bool overwrite_all;
+    bool overwrite_skip;
+    char target_directory[PATH_MAX];
+} Transfer;
+#endif
+
 typedef struct {
     Scratch scratch;
     Terminal terminal;
@@ -210,6 +226,9 @@ typedef struct {
     Panel panels[2];
     Viewer viewer;
     Dialog dialog;
+#if !TINYFM_EMBEDDED_PROFILE
+    Transfer transfer;
+#endif
     int active_panel;
     bool running;
 #if TINYFM_SHELL_SUPPORT
@@ -239,6 +258,7 @@ static const Style STYLE_ARCHIVE = {COLOR_LIGHT_RED, COLOR_BLUE};
 static const Style STYLE_TEMPORARY = {COLOR_YELLOW, COLOR_BLUE};
 static const Style STYLE_HIDDEN = {COLOR_CYAN, COLOR_BLUE};
 static const Style STYLE_SELECTED = {COLOR_BLACK, COLOR_CYAN};
+static const Style STYLE_MARKED = {COLOR_WHITE, COLOR_RED};
 static const Style STYLE_COMMAND = {COLOR_WHITE, COLOR_BLACK};
 static const Style STYLE_KEY_NUMBER = {COLOR_WHITE, COLOR_BLACK};
 static const Style STYLE_KEY_LABEL = {COLOR_BLACK, COLOR_CYAN};
@@ -788,6 +808,39 @@ static void panel_clear_entries(Panel *panel)
     panel->file_count = 0;
     panel->total_file_size = 0;
     panel->truncated = false;
+}
+
+static size_t panel_marked_count(const Panel *panel)
+{
+    size_t count = 0;
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        if (panel->entries[index].kind != ENTRY_PARENT && panel->entries[index].marked) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static FileEntry *panel_selected_entry(Panel *panel);
+
+static void panel_toggle_marked(Panel *panel)
+{
+    FileEntry *entry = panel_selected_entry(panel);
+    if (entry != NULL && entry->kind != ENTRY_PARENT) {
+        entry->marked = !entry->marked;
+        if (panel->selected + 1u < panel->entry_count) {
+            ++panel->selected;
+        }
+    }
+}
+
+static void panel_set_all_marked(Panel *panel, bool marked)
+{
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        if (panel->entries[index].kind == ENTRY_FILE) {
+            panel->entries[index].marked = marked;
+        }
+    }
 }
 
 static bool panel_add_entry(Panel *panel, FileEntry entry)
@@ -1909,12 +1962,20 @@ static void draw_panel_entries(Screen *screen,
             if (entry_index < panel->entry_count) {
                 const FileEntry *entry = &panel->entries[entry_index];
                 bool selected = active && entry_index == panel->selected;
+                Style style;
+                if (selected) {
+                    style = STYLE_SELECTED;
+                } else if (entry->marked) {
+                    style = STYLE_MARKED;
+                } else {
+                    style = entry_style(entry);
+                }
                 screen_fit_text(screen,
                                 cell_start,
                                 screen_row,
                                 entry->name,
                                 cell_width,
-                                selected ? STYLE_SELECTED : entry_style(entry));
+                                style);
             } else {
                 screen_fill_rect(screen,
                                  cell_start,
@@ -1971,6 +2032,17 @@ static void format_panel_summary(const Panel *panel, char *output, size_t capaci
 
     char total_size[32];
     format_compact_size(panel->total_file_size, total_size, sizeof(total_size));
+    size_t marked = panel_marked_count(panel);
+    if (marked > 0) {
+        snprintf(output,
+                 capacity,
+                 "%s (%zu files %zu folders, %zu marked)",
+                 total_size,
+                 panel->file_count,
+                 panel->directory_count,
+                 marked);
+        return;
+    }
     snprintf(output,
              capacity,
              "%s (%zu files %zu folders)",
@@ -2086,8 +2158,13 @@ static void draw_key_bar(Screen *screen, int row, int columns, const Viewer *vie
         {"2", in_viewer ? (viewer->wrap ? "UnWrap" : "Wrap") : "User", in_viewer},
         {"3", "View", !in_viewer},
         {"4", "Edit…", false},
+#if TINYFM_EMBEDDED_PROFILE
         {"5", "Copy", false},
         {"6", "Move", false},
+#else
+        {"5", "Copy", !in_viewer},
+        {"6", "Move", !in_viewer},
+#endif
         {"7", "MkFolder", !in_viewer},
         {"8", "Delete", !in_viewer},
         {"9", "Menu", false},
@@ -2365,8 +2442,11 @@ static void draw_dialog(Screen *screen,
     const char *title;
     const char *prompt;
     const char *hint;
-    const bool has_input = app->dialog.kind == DIALOG_MAKE_FOLDER;
-    const bool has_detail = app->dialog.kind == DIALOG_DELETE;
+    const bool has_input = app->dialog.kind == DIALOG_MAKE_FOLDER ||
+                           app->dialog.kind == DIALOG_COPY ||
+                           app->dialog.kind == DIALOG_MOVE;
+    const bool has_detail = app->dialog.kind == DIALOG_DELETE ||
+                            app->dialog.kind == DIALOG_OVERWRITE;
 
     switch (app->dialog.kind) {
         case DIALOG_MAKE_FOLDER:
@@ -2378,6 +2458,21 @@ static void draw_dialog(Screen *screen,
             title = "Delete";
             prompt = "Delete";
             hint = "Enter - Delete   Esc - Cancel";
+            break;
+        case DIALOG_COPY:
+            title = "Copy";
+            prompt = "Copy to directory";
+            hint = "Enter - Copy   Esc - Cancel";
+            break;
+        case DIALOG_MOVE:
+            title = "Move";
+            prompt = "Move to directory";
+            hint = "Enter - Move   Esc - Cancel";
+            break;
+        case DIALOG_OVERWRITE:
+            title = "Overwrite";
+            prompt = "File already exists";
+            hint = "Y - Yes   N - No   A - All   Esc - Cancel";
             break;
         case DIALOG_QUIT:
             title = "Quit";
@@ -3310,6 +3405,119 @@ static bool remove_entry(const char *path)
     return remove(path) == 0;
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
+static bool copy_entry(const char *source, const char *destination)
+{
+    struct stat metadata;
+    if (stat(source, &metadata) != 0) {
+        return false;
+    }
+
+    if (S_ISDIR(metadata.st_mode)) {
+#ifdef _WIN32
+        if (_mkdir(destination) != 0 && errno != EEXIST) {
+#else
+        if (mkdir(destination, metadata.st_mode & 0777) != 0 && errno != EEXIST) {
+#endif
+            return false;
+        }
+        DIR *directory = opendir(source);
+        if (directory == NULL) {
+            return false;
+        }
+        bool success = true;
+        for (;;) {
+            struct dirent *item = readdir(directory);
+            if (item == NULL) {
+                break;
+            }
+            if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
+                continue;
+            }
+            char child_source[PATH_MAX];
+            char child_destination[PATH_MAX];
+            if (!path_join(child_source, sizeof(child_source), source, item->d_name) ||
+                !path_join(child_destination,
+                           sizeof(child_destination),
+                           destination,
+                           item->d_name) ||
+                !copy_entry(child_source, child_destination)) {
+                success = false;
+                break;
+            }
+        }
+        closedir(directory);
+        return success;
+    }
+
+#ifdef _WIN32
+    int source_fd = open(source, O_RDONLY | O_BINARY);
+    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY,
+                              (int)(metadata.st_mode & 0777));
+#else
+    int source_fd = open(source, O_RDONLY);
+    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC,
+                              metadata.st_mode & 0777);
+#endif
+    if (source_fd < 0 || destination_fd < 0) {
+        if (source_fd >= 0) {
+            close(source_fd);
+        }
+        if (destination_fd >= 0) {
+            close(destination_fd);
+        }
+        return false;
+    }
+
+    char buffer[8192];
+    bool success = true;
+    for (;;) {
+        ssize_t read_count = read(source_fd, buffer, sizeof(buffer));
+        if (read_count < 0) {
+            success = false;
+            break;
+        }
+        if (read_count == 0) {
+            break;
+        }
+        ssize_t offset = 0;
+        while (offset < read_count) {
+            unsigned int chunk = (unsigned int)(read_count - offset);
+            ssize_t written = write(destination_fd, buffer + offset, chunk);
+            if (written < 0) {
+                success = false;
+                break;
+            }
+            offset += written;
+        }
+        if (!success) {
+            break;
+        }
+    }
+
+    close(source_fd);
+    close(destination_fd);
+    return success;
+}
+
+static bool move_entry(const char *source, const char *destination)
+{
+#ifdef _WIN32
+    if (MoveFileExA(source, destination, MOVEFILE_REPLACE_EXISTING)) {
+        return true;
+    }
+#else
+    if (rename(source, destination) == 0) {
+        return true;
+    }
+#endif
+    if (!copy_entry(source, destination)) {
+        return false;
+    }
+    return remove_entry(source);
+}
+#endif
+
 static void refresh_panels_at_path(App *app, const char *path)
 {
     for (int index = 0; index < 2; ++index) {
@@ -3500,6 +3708,35 @@ static void dialog_confirm_make_folder(App *app)
 static void dialog_confirm_delete(App *app)
 {
     Panel *panel = &app->panels[app->active_panel];
+
+    size_t count = panel_marked_count(panel);
+    if (count > 0) {
+        bool failed = false;
+        char failed_name[DIALOG_TEXT_CAPACITY] = "";
+        for (size_t index = 0; index < panel->entry_count; ++index) {
+            FileEntry *entry = &panel->entries[index];
+            if (entry->kind == ENTRY_PARENT || !entry->marked) {
+                continue;
+            }
+            char full_path[PATH_MAX];
+            if (!panel_join_name(panel, entry->name, full_path, sizeof(full_path)) ||
+                !remove_entry(full_path)) {
+                failed = true;
+                snprintf(failed_name, sizeof(failed_name), "%s", entry->name);
+                break;
+            }
+        }
+        if (failed) {
+            panel_set_status(panel, "Cannot delete %s: %s", failed_name, strerror(errno));
+        } else {
+            panel_set_status(panel, "Deleted %zu items", count);
+        }
+        dialog_close(app);
+        refresh_panels_at_path(app, panel->path);
+        panel->selected = 0;
+        return;
+    }
+
     FileEntry *entry = panel_selected_entry(panel);
     if (entry == NULL || entry->kind == ENTRY_PARENT ||
         strcmp(entry->name, app->dialog.text) != 0) {
@@ -3531,6 +3768,147 @@ static void dialog_confirm_delete(App *app)
         panel->selected = selected_index;
     }
 }
+
+#if !TINYFM_EMBEDDED_PROFILE
+static void dialog_open_copy_move(App *app, DialogKind kind)
+{
+    Panel *panel = &app->panels[app->active_panel];
+#if TINYFM_ZIP_SUPPORT
+    if (panel_in_zip(panel)) {
+        panel_set_status(panel, "Read-only inside zip");
+        return;
+    }
+#endif
+    if (panel_marked_count(panel) == 0 && panel_selected_entry(panel) == NULL) {
+        panel_set_status(panel, "Nothing to copy");
+        return;
+    }
+
+    dialog_open(app, kind);
+    const Panel *target = &app->panels[1 - app->active_panel];
+    snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", target->path);
+}
+
+static void transfer_advance(App *app)
+{
+    Panel *panel = &app->panels[app->active_panel];
+    Transfer *transfer = &app->transfer;
+
+    if (transfer->index >= panel->entry_count) {
+        if (transfer->marked_count > 0) {
+            panel_set_status(panel, "%s %zu items to %s",
+                             transfer->move ? "Moved" : "Copied",
+                             transfer->marked_count,
+                             transfer->target_directory);
+        }
+        dialog_close(app);
+        refresh_panels_at_path(app, panel->path);
+        panel->selected = 0;
+        return;
+    }
+
+    FileEntry *entry = &panel->entries[transfer->index++];
+    if (entry->kind == ENTRY_PARENT || (!entry->marked && transfer->marked_count > 0)) {
+        transfer_advance(app);
+        return;
+    }
+
+    char source_path[PATH_MAX];
+    char destination_path[PATH_MAX];
+    if (!panel_join_name(panel, entry->name, source_path, sizeof(source_path)) ||
+        !path_join(destination_path,
+                   sizeof(destination_path),
+                   transfer->target_directory,
+                   entry->name)) {
+        panel_set_status(panel, "Path is too long");
+        dialog_close(app);
+        return;
+    }
+
+    struct stat destination_metadata;
+    const bool destination_exists = stat(destination_path, &destination_metadata) == 0;
+
+    if (destination_exists && !transfer->overwrite_all && !transfer->overwrite_skip) {
+        dialog_open(app, DIALOG_OVERWRITE);
+        snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", entry->name);
+        return;
+    }
+    if (destination_exists && transfer->overwrite_skip) {
+        transfer_advance(app);
+        return;
+    }
+
+    if (transfer->move ? !move_entry(source_path, destination_path)
+                       : !copy_entry(source_path, destination_path)) {
+        panel_set_status(panel, "Cannot %s %s: %s",
+                         transfer->move ? "move" : "copy",
+                         entry->name,
+                         strerror(errno));
+        dialog_close(app);
+        return;
+    }
+
+    transfer_advance(app);
+}
+
+static void dialog_confirm_copy_move(App *app, bool move)
+{
+    Panel *panel = &app->panels[app->active_panel];
+
+    char target_directory[PATH_MAX];
+    snprintf(target_directory, sizeof(target_directory), "%s", app->dialog.text);
+    dialog_close(app);
+
+    struct stat target_metadata;
+    if (target_directory[0] == '\0' || stat(target_directory, &target_metadata) != 0 ||
+        !S_ISDIR(target_metadata.st_mode)) {
+        panel_set_status(panel, "Target is not a directory");
+        return;
+    }
+
+    Transfer *transfer = &app->transfer;
+    memset(transfer, 0, sizeof(*transfer));
+    transfer->move = move;
+    transfer->marked_count = panel_marked_count(panel);
+    if (transfer->marked_count == 0) {
+        FileEntry *entry = panel_selected_entry(panel);
+        if (entry == NULL || entry->kind == ENTRY_PARENT) {
+            panel_set_status(panel, "Nothing to %s", move ? "move" : "copy");
+            return;
+        }
+    }
+
+    snprintf(transfer->target_directory, sizeof(transfer->target_directory), "%s",
+             target_directory);
+    transfer_advance(app);
+}
+
+static void dialog_confirm_overwrite(App *app, Input input)
+{
+    if (input.key == KEY_CHAR) {
+        char choice = (char)toupper((unsigned char)input.character);
+        if (choice == 'Y') {
+            app->transfer.overwrite_all = false;
+            dialog_close(app);
+            transfer_advance(app);
+            return;
+        }
+        if (choice == 'N') {
+            app->transfer.overwrite_all = false;
+            app->transfer.overwrite_skip = true;
+            dialog_close(app);
+            transfer_advance(app);
+            return;
+        }
+        if (choice == 'A') {
+            app->transfer.overwrite_all = true;
+            dialog_close(app);
+            transfer_advance(app);
+            return;
+        }
+    }
+}
+#endif
 
 static void handle_change_drive_key(App *app, Input input)
 {
@@ -3651,6 +4029,16 @@ static void handle_dialog_key(App *app, Input input)
         handle_fast_find_key(app, input);
         return;
     }
+#if !TINYFM_EMBEDDED_PROFILE
+    if (app->dialog.kind == DIALOG_OVERWRITE) {
+        if (input.key == KEY_ESCAPE || input.key == KEY_F10) {
+            dialog_close(app);
+            return;
+        }
+        dialog_confirm_overwrite(app, input);
+        return;
+    }
+#endif
 
     switch (input.key) {
         case KEY_ESCAPE:
@@ -3665,6 +4053,14 @@ static void handle_dialog_key(App *app, Input input)
                 case DIALOG_DELETE:
                     dialog_confirm_delete(app);
                     break;
+#if !TINYFM_EMBEDDED_PROFILE
+                case DIALOG_COPY:
+                    dialog_confirm_copy_move(app, false);
+                    break;
+                case DIALOG_MOVE:
+                    dialog_confirm_copy_move(app, true);
+                    break;
+#endif
                 case DIALOG_QUIT:
                     dialog_close(app);
                     app->running = false;
@@ -3675,13 +4071,17 @@ static void handle_dialog_key(App *app, Input input)
             break;
 
         case KEY_BACKSPACE:
-            if (app->dialog.kind == DIALOG_MAKE_FOLDER) {
+            if (app->dialog.kind == DIALOG_MAKE_FOLDER ||
+                app->dialog.kind == DIALOG_COPY ||
+                app->dialog.kind == DIALOG_MOVE) {
                 text_erase_last(app->dialog.text);
             }
             break;
 
         case KEY_CHAR:
-            if (app->dialog.kind == DIALOG_MAKE_FOLDER) {
+            if (app->dialog.kind == DIALOG_MAKE_FOLDER ||
+                app->dialog.kind == DIALOG_COPY ||
+                app->dialog.kind == DIALOG_MOVE) {
                 text_append_char(app->dialog.text, DIALOG_TEXT_CAPACITY, input.character);
             }
             break;
@@ -3785,6 +4185,28 @@ static void handle_panel_key(App *app, Input input)
             view_selected_file(app, active);
             break;
 
+        case KEY_MARK:
+            panel_toggle_marked(active);
+            break;
+
+        case KEY_MARK_ALL:
+            panel_set_all_marked(active, true);
+            break;
+
+        case KEY_UNMARK_ALL:
+            panel_set_all_marked(active, false);
+            break;
+
+#if !TINYFM_EMBEDDED_PROFILE
+        case KEY_F5:
+            dialog_open_copy_move(app, DIALOG_COPY);
+            break;
+
+        case KEY_F6:
+            dialog_open_copy_move(app, DIALOG_MOVE);
+            break;
+#endif
+
         case KEY_CTRL_F3:
         case KEY_CTRL_F4:
         case KEY_CTRL_F5:
@@ -3830,6 +4252,8 @@ static void handle_panel_key(App *app, Input input)
 
         case KEY_F2:
 #if TINYFM_EMBEDDED_PROFILE
+        case KEY_F5:
+        case KEY_F6:
         case KEY_CTRL_F8:
         case KEY_CTRL_F9:
 #endif

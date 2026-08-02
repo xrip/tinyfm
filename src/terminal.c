@@ -657,12 +657,17 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
         case VK_TAB: input.key = KEY_TAB; return input;
         case VK_ESCAPE: input.key = KEY_ESCAPE; return input;
         case VK_BACK: input.key = KEY_BACKSPACE; return input;
+        case VK_INSERT: input.key = KEY_MARK; return input;
         case VK_F2: input.key = KEY_F2; return input;
         case VK_F3: input.key = KEY_F3; return input;
+        case VK_F5: input.key = KEY_F5; return input;
+        case VK_F6: input.key = KEY_F6; return input;
         case VK_F7: input.key = KEY_F7; return input;
         case VK_F8: input.key = KEY_F8; return input;
         case VK_F10: input.key = KEY_F10; return input;
         case VK_RETURN: input.key = KEY_ENTER; return input;
+        case VK_ADD: input.key = KEY_MARK_ALL; return input;
+        case VK_SUBTRACT: input.key = KEY_UNMARK_ALL; return input;
         default: break;
     }
 
@@ -1159,6 +1164,10 @@ static void read_escape_sequence(Input *input)
             input->key = KEY_F2;
         } else if (third == 'R') {
             input->key = KEY_F3;
+        } else if (third == 'S') {
+            input->key = KEY_F5;
+        } else if (third == 'T') {
+            input->key = KEY_F6;
         }
         return;
     }
@@ -1193,6 +1202,7 @@ static void read_escape_sequence(Input *input)
                 switch (number) {
                     case 11: input->key = KEY_ALT_F1; return;
                     case 12: input->key = KEY_ALT_F2; return;
+                    case 2: input->key = KEY_MARK_ALL; return;
                     default: return;
                 }
             }
@@ -1213,8 +1223,12 @@ static void read_escape_sequence(Input *input)
                 case 7: input->key = KEY_HOME; return;
                 case 4:
                 case 8: input->key = KEY_END; return;
+                case 2: input->key = KEY_MARK; return;
+                case 3: input->key = KEY_UNMARK_ALL; return;
                 case 5: input->key = KEY_PAGE_UP; return;
                 case 6: input->key = KEY_PAGE_DOWN; return;
+                case 15: input->key = KEY_F5; return;
+                case 17: input->key = KEY_F6; return;
                 case 12: input->key = KEY_F2; return;
                 case 13: input->key = KEY_F3; return;
                 case 18: input->key = KEY_F7; return;
