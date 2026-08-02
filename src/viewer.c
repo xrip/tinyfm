@@ -308,6 +308,38 @@ static uint32_t line_reader_next(LineReader *reader, bool *end_of_line)
     if (*end_of_line) {
         return 0;
     }
+
+#if TINYFM_EDITOR
+    unsigned char first = (unsigned char)reader->text[reader->index];
+    char bytes[5] = {(char)first, 0, 0, 0, 0};
+    size_t length = 1;
+    if ((first & 0xe0u) == 0xc0u) {
+        length = 2;
+    } else if ((first & 0xf0u) == 0xe0u) {
+        length = 3;
+    } else if ((first & 0xf8u) == 0xf0u) {
+        length = 4;
+    }
+    if (length > reader->length - reader->index) {
+        length = 1;
+    }
+    for (size_t index = 1; index < length; ++index) {
+        unsigned char byte = (unsigned char)reader->text[reader->index + index];
+        if ((byte & 0xc0u) != 0x80u) {
+            length = 1;
+            break;
+        }
+        bytes[index] = (char)byte;
+    }
+
+    const char *cursor = bytes;
+    uint32_t codepoint = utf8_decode(&cursor);
+    size_t step = (size_t)(cursor - bytes);
+    if (step == 0) {
+        codepoint = first;
+        step = 1;
+    }
+#else
     const char *previous = reader->text + reader->index;
     const char *cursor = previous;
     uint32_t codepoint = utf8_decode(&cursor);
@@ -316,6 +348,7 @@ static uint32_t line_reader_next(LineReader *reader, bool *end_of_line)
         codepoint = (unsigned char)*previous;
         step = 1;
     }
+#endif
     reader->index += step;
     if (reader->index > reader->length) {
         reader->index = reader->length;
@@ -664,6 +697,7 @@ static bool edit_buf_replace(Viewer *viewer,
     }
     viewer->edit_len = new_len;
     viewer->file_size = (uint64_t)new_len;
+    syntax_highlighter_invalidate_after(&viewer->syntax, (uint64_t)start);
     return true;
 }
 
@@ -755,6 +789,7 @@ static bool viewer_insert_bytes(Viewer *viewer, const char *bytes, size_t count)
     memcpy(viewer->line + viewer->cursor_byte, bytes, count);
     viewer->cursor_byte += count;
     viewer->dirty = true;
+    syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
     viewer_set_status(viewer, "");
     return true;
 }
@@ -772,6 +807,7 @@ static void viewer_delete_backward(Viewer *viewer)
     viewer->line_length -= remove;
     viewer->cursor_byte = previous;
     viewer->dirty = true;
+    syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
 }
 
 static void viewer_delete_forward(Viewer *viewer)
@@ -786,6 +822,7 @@ static void viewer_delete_forward(Viewer *viewer)
             viewer->line_length - next);
     viewer->line_length -= remove;
     viewer->dirty = true;
+    syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
 }
 
 /* Replace the whole span with left + newline + right + original terminator. */
@@ -981,6 +1018,7 @@ static bool viewer_start_editing(Viewer *viewer, uint64_t start_offset)
     viewer->editing = true;
     viewer->preferred_col = 0;
     viewer->crlf = viewer_detect_crlf(viewer);
+    syntax_highlighter_init(&viewer->syntax, viewer->path);
     viewer_load_line_at(viewer, start_offset);
     return true;
 }
@@ -1140,6 +1178,129 @@ bool viewer_is_editing(const Viewer *viewer)
 static bool viewer_editing_line(const Viewer *viewer, uint64_t line_start)
 {
     return viewer->editing && viewer->line_loaded && line_start == viewer->line_start;
+}
+
+typedef struct {
+    const char *text;
+    size_t length;
+} EditorLine;
+
+static EditorLine viewer_editor_line(Viewer *viewer,
+                                     uint64_t line_start,
+                                     uint64_t line_end)
+{
+    if (viewer_editing_line(viewer, line_start)) {
+        return (EditorLine){.text = viewer->line, .length = viewer->line_length};
+    }
+    uint64_t content_end = viewer_content_end(viewer, line_start, line_end);
+    return (EditorLine){
+        .text = viewer->edit_buf + (size_t)line_start,
+        .length = (size_t)(content_end - line_start)
+    };
+}
+
+static Style syntax_role_style(SyntaxRole role)
+{
+    switch (role) {
+        case SYNTAX_COMMENT:
+            return (Style){COLOR_DARK_GRAY, COLOR_BLUE};
+        case SYNTAX_STRING:
+            return (Style){COLOR_LIGHT_GREEN, COLOR_BLUE};
+        case SYNTAX_NUMBER:
+        case SYNTAX_TAG:
+            return (Style){COLOR_LIGHT_CYAN, COLOR_BLUE};
+        case SYNTAX_KEYWORD:
+            return (Style){COLOR_BRIGHT_YELLOW, COLOR_BLUE};
+        case SYNTAX_DIRECTIVE:
+        case SYNTAX_KEY:
+            return (Style){COLOR_LIGHT_MAGENTA, COLOR_BLUE};
+        case SYNTAX_TEXT:
+        default:
+            return STYLE_PANEL;
+    }
+}
+
+static SyntaxState draw_editor_line(Screen *screen,
+                                    int row,
+                                    int columns,
+                                    EditorLine text,
+                                    size_t left_column,
+                                    SyntaxLanguage language,
+                                    SyntaxState state)
+{
+    screen_fill_rect(screen, 0, row, columns, 1, ' ', STYLE_PANEL);
+
+    SyntaxLine syntax;
+    SyntaxSpan span;
+    syntax_line_begin(&syntax, language, state, text.text, text.length);
+    bool have_span = syntax_line_next(&syntax, &span);
+
+    LineReader reader = line_from_buffer(text.text, text.length);
+    size_t visual_column = 0;
+    int x = 0;
+    for (;;) {
+        size_t byte_index = reader.index;
+        bool end_of_line = false;
+        uint32_t codepoint = line_reader_next(&reader, &end_of_line);
+        if (end_of_line) {
+            break;
+        }
+        while (have_span && byte_index >= span.start + span.length) {
+            have_span = syntax_line_next(&syntax, &span);
+        }
+        Style style = have_span ? syntax_role_style(span.role) : STYLE_PANEL;
+
+        if (codepoint == '\t') {
+            size_t tab_stop = (visual_column + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
+            while (visual_column < tab_stop) {
+                if (visual_column >= left_column && x < columns) {
+                    screen_put_codepoint(screen, x++, row, ' ', style);
+                }
+                ++visual_column;
+            }
+            continue;
+        }
+
+        codepoint = line_display_codepoint(codepoint);
+        int width = (int)line_codepoint_width(codepoint);
+        if (visual_column >= left_column && x < columns) {
+            if (x + width <= columns) {
+                screen_put_codepoint(screen, x, row, codepoint, style);
+                x += width;
+            } else {
+                x = columns;
+            }
+        }
+        visual_column += (size_t)width;
+    }
+    while (have_span) {
+        have_span = syntax_line_next(&syntax, &span);
+    }
+    return syntax_line_state(&syntax);
+}
+
+static SyntaxState viewer_syntax_state_at(Viewer *viewer, uint64_t target)
+{
+    uint64_t offset = 0;
+    SyntaxState state = SYNTAX_NORMAL;
+    (void)syntax_highlighter_find(&viewer->syntax, target, &offset, &state);
+
+    while (offset < target) {
+        uint64_t next = viewer_next_line_start(viewer, offset);
+        if (next <= offset || next > target) {
+            break;
+        }
+        EditorLine line = viewer_editor_line(viewer, offset, next);
+        state = syntax_parse_line(viewer->syntax.language,
+                                  state,
+                                  line.text,
+                                  line.length);
+        offset = next;
+    }
+    if (offset == target) {
+        syntax_highlighter_store(&viewer->syntax, target, state);
+    }
+    return state;
 }
 #endif
 
@@ -1351,6 +1512,12 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
     uint64_t line_offset = viewer->top_offset;
     int cursor_x = 0;
     int cursor_y = 1;
+#if TINYFM_EDITOR
+    SyntaxState syntax_state = SYNTAX_NORMAL;
+    if (viewer->editing) {
+        syntax_state = viewer_syntax_state_at(viewer, line_offset);
+    }
+#endif
 
     for (int row = 1; row <= content_rows && line_offset <= viewer->file_size; ) {
         if (line_offset == viewer->file_size && viewer->file_size > 0) {
@@ -1359,23 +1526,60 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
         uint64_t this_line = line_offset;
         uint64_t next_line = viewer_next_line_start(viewer, this_line);
 
-        if (!viewer->wrap) {
-            draw_viewer_line(screen, row, columns,
-                             viewer_line_reader(viewer, this_line), viewer->left_column);
-            viewer_track_cursor(viewer, this_line, row, viewer->left_column, columns,
-                                &cursor_x, &cursor_y);
-            ++row;
-        } else {
-            size_t width = line_display_width(viewer_line_reader(viewer, this_line));
-            size_t offset = 0;
-            do {
-                draw_viewer_line(screen, row, columns,
-                                 viewer_line_reader(viewer, this_line), offset);
-                viewer_track_cursor(viewer, this_line, row, offset, columns,
+#if TINYFM_EDITOR
+        if (viewer->editing) {
+            EditorLine line = viewer_editor_line(viewer, this_line, next_line);
+            if (!viewer->wrap) {
+                syntax_state = draw_editor_line(screen,
+                                                row,
+                                                columns,
+                                                line,
+                                                viewer->left_column,
+                                                viewer->syntax.language,
+                                                syntax_state);
+                viewer_track_cursor(viewer, this_line, row, viewer->left_column, columns,
                                     &cursor_x, &cursor_y);
                 ++row;
-                offset += (size_t)columns;
-            } while (offset < width && row <= content_rows);
+            } else {
+                size_t width = line_display_width(line_from_buffer(line.text, line.length));
+                size_t offset = 0;
+                SyntaxState next_state = syntax_state;
+                do {
+                    next_state = draw_editor_line(screen,
+                                                  row,
+                                                  columns,
+                                                  line,
+                                                  offset,
+                                                  viewer->syntax.language,
+                                                  syntax_state);
+                    viewer_track_cursor(viewer, this_line, row, offset, columns,
+                                        &cursor_x, &cursor_y);
+                    ++row;
+                    offset += (size_t)columns;
+                } while (offset < width && row <= content_rows);
+                syntax_state = next_state;
+            }
+        } else
+#endif
+        {
+            if (!viewer->wrap) {
+                draw_viewer_line(screen, row, columns,
+                                 viewer_line_reader(viewer, this_line), viewer->left_column);
+                viewer_track_cursor(viewer, this_line, row, viewer->left_column, columns,
+                                    &cursor_x, &cursor_y);
+                ++row;
+            } else {
+                size_t width = line_display_width(viewer_line_reader(viewer, this_line));
+                size_t offset = 0;
+                do {
+                    draw_viewer_line(screen, row, columns,
+                                     viewer_line_reader(viewer, this_line), offset);
+                    viewer_track_cursor(viewer, this_line, row, offset, columns,
+                                        &cursor_x, &cursor_y);
+                    ++row;
+                    offset += (size_t)columns;
+                } while (offset < width && row <= content_rows);
+            }
         }
 
         if (next_line <= this_line) {
@@ -1387,8 +1591,23 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
             /* A file that ends with a newline has one empty line at EOF. */
             if (row <= content_rows && viewer->file_size > 0 &&
                 viewer_byte_at(viewer, viewer->file_size - 1u) == '\n') {
-                draw_viewer_line(screen, row, columns,
-                                 viewer_line_reader(viewer, line_offset), viewer->left_column);
+#if TINYFM_EDITOR
+                if (viewer->editing) {
+                    EditorLine line = viewer_editor_line(viewer, line_offset, line_offset);
+                    (void)draw_editor_line(screen,
+                                           row,
+                                           columns,
+                                           line,
+                                           viewer->left_column,
+                                           viewer->syntax.language,
+                                           syntax_state);
+                } else
+#endif
+                {
+                    draw_viewer_line(screen, row, columns,
+                                     viewer_line_reader(viewer, line_offset),
+                                     viewer->left_column);
+                }
                 viewer_track_cursor(viewer, line_offset, row, viewer->left_column, columns,
                                     &cursor_x, &cursor_y);
             }

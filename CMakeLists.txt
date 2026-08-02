@@ -40,6 +40,9 @@ set(TINYFM_SOURCES
     src/fileio.c
     src/viewer.c
 )
+if(NOT TINYFM_EMBEDDED_PROFILE)
+    list(APPEND TINYFM_SOURCES src/syntax.c)
+endif()
 if(TINYFM_ZIP_SUPPORT)
     list(APPEND TINYFM_SOURCES src/zip.c)
 endif()
@@ -166,6 +169,9 @@ if(TINYFM_BUILD_TESTS)
     if(TINYFM_DOS_FRAMEBUFFER)
         list(APPEND _copy_test_sources src/dosfb.c)
     endif()
+    if(NOT TINYFM_EMBEDDED_PROFILE)
+        list(APPEND _copy_test_sources src/syntax.c)
+    endif()
     add_executable(copy_test ${_copy_test_sources})
     target_include_directories(copy_test PRIVATE src)
     target_compile_definitions(copy_test PRIVATE TINYFM_NO_MAIN=1)
@@ -185,6 +191,7 @@ if(TINYFM_BUILD_TESTS)
             src/scratch.c
             src/textui.c
             src/fileio.c
+            src/syntax.c
         )
         if(TINYFM_DOS_FRAMEBUFFER)
             list(APPEND _editor_test_sources src/dosfb.c)
@@ -194,6 +201,14 @@ if(TINYFM_BUILD_TESTS)
         tinyfm_apply_core_settings(editor_test)
         add_test(NAME editor_line_edits
                  COMMAND editor_test "${CMAKE_CURRENT_BINARY_DIR}")
+
+        add_executable(syntax_test
+            tests/syntax_test.c
+            src/syntax.c
+        )
+        target_include_directories(syntax_test PRIVATE src)
+        tinyfm_apply_core_settings(syntax_test)
+        add_test(NAME syntax_highlighting COMMAND syntax_test)
     endif()
 
     if(TINYFM_ZIP_SUPPORT)

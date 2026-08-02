@@ -193,6 +193,30 @@ static void check_opens_a_non_ascii_name(const char *directory)
     file_remove(path);
 }
 
+static void check_edit_invalidates_later_syntax_state(const char *directory)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/syntax-editor-test.c", directory);
+    write_text_file(path, "int value;\nreturn;\n");
+
+    Viewer viewer = {0};
+    check(viewer_open(&viewer, path, true), "open C file for syntax state check");
+    check(viewer.syntax.language == SYNTAX_C_LIKE, "editor selected C syntax rules");
+
+    syntax_highlighter_store(&viewer.syntax, 11, SYNTAX_BLOCK_COMMENT);
+    send(&viewer, KEY_END);
+    type(&viewer, 'X');
+
+    uint64_t offset = UINT64_MAX;
+    SyntaxState state = UINT8_MAX;
+    check(syntax_highlighter_find(&viewer.syntax, 11, &offset, &state) &&
+              offset == 0 && state == SYNTAX_NORMAL,
+          "editing a line dropped later syntax state");
+
+    viewer_close(&viewer);
+    file_remove(path);
+}
+
 int main(int argument_count, char **arguments)
 {
     const char *directory = argument_count > 1 ? arguments[1] : ".";
@@ -205,6 +229,7 @@ int main(int argument_count, char **arguments)
     check_save_keeps_every_change(path);
     check_split_and_join(path);
     check_opens_a_non_ascii_name(directory);
+    check_edit_invalidates_later_syntax_state(directory);
 
     remove(path);
     if (failures > 0) {

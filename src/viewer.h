@@ -8,6 +8,9 @@
 #include "config.h"
 #include "scratch.h"
 #include "terminal.h"
+#if TINYFM_EDITOR
+#include "syntax.h"
+#endif
 
 typedef enum {
     VIEWER_STAY = 0,
@@ -51,6 +54,7 @@ typedef struct {
     char *edit_buf;
     size_t edit_len;
     size_t edit_cap;
+    SyntaxHighlighter syntax;
 #endif
 } Viewer;
 
