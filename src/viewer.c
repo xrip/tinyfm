@@ -162,15 +162,8 @@ static uint64_t viewer_previous_line_start(Viewer *viewer, uint64_t offset)
         return 0;
     }
 
-    uint64_t cursor = offset - 1u;
-    int b = viewer_byte_at(viewer, cursor);
-    if (b < 0) {
-        return 0;
-    }
-    if (b == '\n') {
-        if (cursor == 0) {
-            return 0;
-        }
+    uint64_t cursor = offset;
+    if (viewer_byte_at(viewer, cursor - 1u) == '\n') {
         --cursor;
     }
     while (cursor > 0) {
@@ -413,6 +406,20 @@ static size_t line_display_width(LineReader reader)
     }
 }
 
+typedef struct {
+    uint64_t line;
+    size_t column;
+} ViewerPosition;
+
+static bool viewer_positions_equal(ViewerPosition left, ViewerPosition right);
+static bool viewer_position_before(ViewerPosition left, ViewerPosition right);
+static ViewerPosition viewer_next_wrapped_row(Viewer *viewer,
+                                               ViewerPosition position,
+                                               int columns);
+static ViewerPosition viewer_previous_wrapped_row(Viewer *viewer,
+                                                   ViewerPosition position,
+                                                   int columns);
+
 static size_t viewer_column_at(Viewer *viewer, uint64_t line_start, uint64_t target)
 {
     LineReader reader = line_from_offset(viewer, line_start);
@@ -566,6 +573,46 @@ static size_t viewer_cursor_column(const Viewer *viewer)
     return line_visual_column(viewer->line, viewer->line_length, viewer->cursor_byte);
 }
 
+static void viewer_ensure_wrapped_cursor_visible(Viewer *viewer, int columns, int rows)
+{
+    size_t step = columns > 0 ? (size_t)columns : 1u;
+    ViewerPosition cursor = {
+        .line = viewer->line_start,
+        .column = viewer_cursor_column(viewer) / step * step
+    };
+    ViewerPosition top = {
+        .line = viewer->top_offset,
+        .column = viewer->left_column
+    };
+
+    if (viewer_position_before(cursor, top)) {
+        top = cursor;
+    } else {
+        ViewerPosition bottom = top;
+        int limit = viewer_content_rows(rows);
+        for (int row = 1; row < limit; ++row) {
+            ViewerPosition next = viewer_next_wrapped_row(viewer, bottom, columns);
+            if (viewer_positions_equal(next, bottom)) {
+                break;
+            }
+            bottom = next;
+        }
+        if (viewer_position_before(bottom, cursor)) {
+            top = cursor;
+            for (int row = 1; row < limit; ++row) {
+                ViewerPosition previous = viewer_previous_wrapped_row(viewer, top, columns);
+                if (viewer_positions_equal(previous, top)) {
+                    break;
+                }
+                top = previous;
+            }
+        }
+    }
+
+    viewer->top_offset = top.line;
+    viewer->left_column = top.column;
+}
+
 static void viewer_load_line_at(Viewer *viewer, uint64_t line_start)
 {
     uint64_t line_end = viewer_line_end(viewer, line_start);
@@ -604,6 +651,11 @@ static void viewer_sync_preferred_col(Viewer *viewer)
 /* Adjust top_offset and left_column so the cursor is visible on screen. */
 static void viewer_ensure_cursor_visible(Viewer *viewer, int columns, int rows)
 {
+    if (viewer->wrap) {
+        viewer_ensure_wrapped_cursor_visible(viewer, columns, rows);
+        return;
+    }
+
     /* --- Vertical --- */
     if (viewer->line_start < viewer->top_offset) {
         viewer->top_offset = viewer->line_start;
@@ -643,14 +695,11 @@ static void viewer_ensure_cursor_visible(Viewer *viewer, int columns, int rows)
     }
     viewer_clamp_top(viewer, rows);
 
-    /* --- Horizontal (non-wrap only) --- */
-    if (!viewer->wrap) {
-        size_t visual = viewer_cursor_column(viewer);
-        if (visual < viewer->left_column) {
-            viewer->left_column = visual;
-        } else if (visual >= viewer->left_column + (size_t)columns) {
-            viewer->left_column = visual - (size_t)columns + 1u;
-        }
+    size_t visual = viewer_cursor_column(viewer);
+    if (visual < viewer->left_column) {
+        viewer->left_column = visual;
+    } else if (visual >= viewer->left_column + (size_t)columns) {
+        viewer->left_column = visual - (size_t)columns + 1u;
     }
 }
 
@@ -1078,6 +1127,8 @@ static bool viewer_start_editing(Viewer *viewer, uint64_t start_offset)
     }
     viewer->editing = true;
     viewer->preferred_col = 0;
+    viewer->top_offset = start_offset;
+    viewer->left_column = 0;
     viewer->crlf = viewer_detect_crlf(viewer);
     syntax_highlighter_init(&viewer->syntax, viewer->path);
     viewer_load_line_at(viewer, start_offset);
@@ -1158,8 +1209,10 @@ static ViewerAction viewer_handle_edit_key(Viewer *viewer, Input input, int colu
             viewer_place_cursor(viewer, 0, columns, rows);
             return VIEWER_STAY;
         case KEY_CTRL_END:
-            viewer->preferred_col = 0;
-            viewer_place_cursor(viewer, viewer_last_line_start(viewer), columns, rows);
+            viewer_load_line_at(viewer, viewer_last_line_start(viewer));
+            viewer->cursor_byte = viewer->line_length;
+            viewer_sync_preferred_col(viewer);
+            viewer_ensure_cursor_visible(viewer, columns, rows);
             return VIEWER_STAY;
         case KEY_PAGE_UP:
             viewer_page_vertical(viewer, false, columns, rows);
@@ -1486,11 +1539,6 @@ static LineReader viewer_line_reader(Viewer *viewer, uint64_t line_start)
 #endif
     return line_from_offset(viewer, line_start);
 }
-
-typedef struct {
-    uint64_t line;
-    size_t column;
-} ViewerPosition;
 
 static bool viewer_positions_equal(ViewerPosition left, ViewerPosition right)
 {
@@ -1898,6 +1946,8 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
             } else {
                 size_t width = line_display_width(line_from_buffer(line.text, line.length));
                 size_t offset = this_line == viewer->top_offset ? viewer->left_column : 0;
+                bool cursor_after_full_row = viewer_editing_line(viewer, this_line) &&
+                                             viewer_cursor_column(viewer) == width;
                 SyntaxState next_state = syntax_state;
                 do {
                     next_state = draw_editor_line(screen,
@@ -1913,7 +1963,8 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
                                         &cursor_x, &cursor_y);
                     ++row;
                     offset += (size_t)columns;
-                } while (offset < width && row <= content_rows);
+                } while ((offset < width || (cursor_after_full_row && offset == width)) &&
+                         row <= content_rows);
                 syntax_state = next_state;
             }
         } else

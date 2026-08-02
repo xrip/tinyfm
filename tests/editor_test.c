@@ -217,6 +217,87 @@ static void check_edit_invalidates_later_syntax_state(const char *directory)
     file_remove(path);
 }
 
+static void check_wrapped_ctrl_end_keeps_cursor_visible(const char *path)
+{
+    char text[2405];
+    memcpy(text, "head\n", 5);
+    memset(text + 5, 'x', sizeof(text) - 5u);
+    FILE *file = fopen(path, "wb");
+    check(file != NULL, "make wrapped editor file");
+    if (file == NULL) {
+        return;
+    }
+    check(fwrite(text, 1, sizeof(text), file) == sizeof(text), "write wrapped editor file");
+    fclose(file);
+
+    Viewer viewer = {0};
+    check(viewer_open(&viewer, path, false), "open wrapped editor file in viewer mode");
+    send(&viewer, KEY_F2);
+    send(&viewer, KEY_END);
+    check(viewer.left_column == 560, "viewer is on a later wrapped row");
+
+    send(&viewer, KEY_F4);
+    check(viewer_is_editing(&viewer) && viewer.left_column == 0,
+          "editor drops the viewer wrapped-row column");
+    send(&viewer, KEY_CTRL_END);
+    check(viewer.line_start == 5 && viewer.cursor_byte == 2400,
+          "Ctrl+End goes to the true file end");
+    check(viewer.top_offset == 5 && viewer.left_column == 640,
+          "the wrapped file-end cursor stays on screen");
+
+    send(&viewer, KEY_LEFT);
+    check(viewer.cursor_byte == 2399, "Left moves from the wrapped file end");
+    send(&viewer, KEY_RIGHT);
+    check(viewer.cursor_byte == 2400 && viewer.left_column == 640,
+          "Right returns to the visible wrapped file end");
+    viewer_close(&viewer);
+}
+
+static void check_empty_lines_are_navigation_rows(const char *path)
+{
+    write_text_file(path, "one\n\nthree\n");
+
+    Viewer viewer = {0};
+    check(viewer_open(&viewer, path, true), "open empty-line editor file");
+    send(&viewer, KEY_CTRL_END);
+    check(viewer.line_start == 11 && viewer.line_length == 0,
+          "Ctrl+End lands on the final empty line");
+    send(&viewer, KEY_UP);
+    check(viewer.line_start == 5, "Up leaves the final empty line");
+    send(&viewer, KEY_UP);
+    check(viewer.line_start == 4 && viewer.line_length == 0,
+          "Up lands on an empty line");
+    send(&viewer, KEY_UP);
+    check(viewer.line_start == 0, "Up moves past the empty line once");
+    viewer_close(&viewer);
+}
+
+static void check_file_end_counts_empty_lines(const char *path)
+{
+    char text[45];
+    for (size_t offset = 0; offset < sizeof(text); offset += 3u) {
+        memcpy(text + offset, "x\n\n", 3);
+    }
+    FILE *file = fopen(path, "wb");
+    check(file != NULL, "make empty-line viewer file");
+    if (file == NULL) {
+        return;
+    }
+    check(fwrite(text, 1, sizeof(text), file) == sizeof(text),
+          "write empty-line viewer file");
+    fclose(file);
+
+    Viewer viewer = {0};
+    check(viewer_open(&viewer, path, false), "open empty-line viewer file");
+    send(&viewer, KEY_CTRL_END);
+    check(viewer.top_offset == 12, "unwrapped End reaches the last screen");
+    send(&viewer, KEY_CTRL_HOME);
+    send(&viewer, KEY_F2);
+    send(&viewer, KEY_CTRL_END);
+    check(viewer.top_offset == 12, "wrapped End reaches the last screen");
+    viewer_close(&viewer);
+}
+
 int main(int argument_count, char **arguments)
 {
     const char *directory = argument_count > 1 ? arguments[1] : ".";
@@ -230,6 +311,9 @@ int main(int argument_count, char **arguments)
     check_split_and_join(path);
     check_opens_a_non_ascii_name(directory);
     check_edit_invalidates_later_syntax_state(directory);
+    check_wrapped_ctrl_end_keeps_cursor_visible(path);
+    check_empty_lines_are_navigation_rows(path);
+    check_file_end_counts_empty_lines(path);
 
     remove(path);
     if (failures > 0) {
