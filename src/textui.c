@@ -4,7 +4,7 @@
 #include <string.h>
 #include <time.h>
 
-const Style STYLE_PANEL = {COLOR_WHITE, COLOR_BLUE};
+const Style STYLE_PANEL = {COLOR_LIGHT_CYAN, COLOR_BLUE};
 const Style STYLE_BORDER = {COLOR_LIGHT_CYAN, COLOR_BLUE};
 const Style STYLE_HEADER = {COLOR_BRIGHT_YELLOW, COLOR_BLUE};
 const Style STYLE_ACTIVE_TITLE = {COLOR_BLACK, COLOR_CYAN};
