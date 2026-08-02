@@ -1,6 +1,6 @@
-/* Desktop-only smoke test for the copy, move, and delete file operations.
+/* Desktop-only checks for the copy, move, and delete file operations.
  * Compiles the file manager internals by including main.c, so it can reach
- * the static copy_entry / move_entry / remove_entry helpers directly.
+ * the static helpers and drive the panel/dialog flow above them directly.
  * TINYFM_NO_MAIN is supplied by the build so main.c does not export main(). */
 
 #include "../src/main.c"
@@ -15,21 +15,361 @@
 #define TEST_MKDIR(path) (mkdir(path, 0755))
 #endif
 
-static int path_is_file(const char *path)
+static int failures;
+
+static void check(bool condition, const char *what)
+{
+    if (!condition) {
+        printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+static bool path_is_file(const char *path)
 {
     struct stat metadata;
     return stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode);
 }
 
-static int write_text_file(const char *path, const char *text)
+static void write_text_file(const char *path, const char *text)
 {
     FILE *file = fopen(path, "wb");
     if (file == NULL) {
-        return 0;
+        perror(path);
+        ++failures;
+        return;
     }
     fputs(text, file);
     fclose(file);
-    return 1;
+}
+
+/* Content, not just presence: a truncating copy still leaves the file there. */
+static bool file_has_text(const char *path, const char *text)
+{
+    char buffer[256] = "";
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return false;
+    }
+    size_t read_count = fread(buffer, 1, sizeof(buffer) - 1u, file);
+    buffer[read_count] = '\0';
+    fclose(file);
+    return strcmp(buffer, text) == 0;
+}
+
+static void make_dir(const char *path)
+{
+    if (TEST_MKDIR(path) != 0 && errno != EEXIST) {
+        perror(path);
+        ++failures;
+    }
+}
+
+static void join(char *output, const char *directory, const char *name)
+{
+    snprintf(output, PATH_MAX, "%s/%s", directory, name);
+}
+
+/* ---- the copy, move, and delete helpers ---- */
+
+static void test_copy_move_remove(const char *base)
+{
+    char source_directory[PATH_MAX];
+    char target_directory[PATH_MAX];
+    char source_file[PATH_MAX];
+    char target_file[PATH_MAX];
+    char nested_directory[PATH_MAX];
+    char nested_source[PATH_MAX];
+    char nested_target[PATH_MAX];
+    char moved_file[PATH_MAX];
+
+    join(source_directory, base, "src");
+    join(target_directory, base, "dst");
+    make_dir(source_directory);
+    make_dir(target_directory);
+
+    join(source_file, source_directory, "a.txt");
+    join(target_file, target_directory, "a.txt");
+    join(nested_directory, source_directory, "sub");
+    join(nested_source, nested_directory, "inner.txt");
+    snprintf(nested_target, sizeof(nested_target), "%s/sub/inner.txt", target_directory);
+    join(moved_file, target_directory, "moved.txt");
+
+    write_text_file(source_file, "hello");
+    make_dir(nested_directory);
+    write_text_file(nested_source, "world");
+
+    check(copy_entry(source_file, target_file), "copy_entry single file");
+    check(file_has_text(target_file, "hello"), "copied file keeps its content");
+
+    check(copy_entry(source_directory, target_directory), "copy_entry directory tree");
+    check(file_has_text(nested_target, "world"), "nested copy keeps its content");
+
+    check(move_entry(source_file, moved_file), "move_entry");
+    check(file_has_text(moved_file, "hello"), "moved file keeps its content");
+    check(!path_is_file(source_file), "move removes the source");
+
+    check(remove_entry(moved_file), "remove_entry");
+    check(!path_is_file(moved_file), "removed file is gone");
+
+    (void)remove_entry(source_directory);
+    (void)remove_entry(target_directory);
+}
+
+/* ---- the panel and dialog flow above those helpers ---- */
+
+typedef struct {
+    App app;
+    char source_directory[PATH_MAX];
+    char target_directory[PATH_MAX];
+} Fixture;
+
+/* A fresh src/dst pair, ready for files. */
+static void fixture_open(Fixture *fixture, const char *base)
+{
+    join(fixture->source_directory, base, "src");
+    join(fixture->target_directory, base, "dst");
+    (void)remove_entry(fixture->source_directory);
+    (void)remove_entry(fixture->target_directory);
+    make_dir(fixture->source_directory);
+    make_dir(fixture->target_directory);
+}
+
+/* Two panels over that pair, as the program has after startup. */
+static void fixture_load(Fixture *fixture)
+{
+    memset(&fixture->app, 0, sizeof(fixture->app));
+    panel_load(&fixture->app.panels[0], fixture->source_directory);
+    panel_load(&fixture->app.panels[1], fixture->target_directory);
+    fixture->app.active_panel = 0;
+}
+
+static void fixture_close(Fixture *fixture)
+{
+    panel_destroy(&fixture->app.panels[0]);
+    panel_destroy(&fixture->app.panels[1]);
+    (void)remove_entry(fixture->source_directory);
+    (void)remove_entry(fixture->target_directory);
+}
+
+static void fixture_start_copy(Fixture *fixture, const char *target)
+{
+    dialog_open(&fixture->app, DIALOG_COPY);
+    snprintf(fixture->app.dialog.text, sizeof(fixture->app.dialog.text), "%s", target);
+    dialog_confirm_copy_move(&fixture->app, false);
+}
+
+static void answer_overwrite(Fixture *fixture, char character)
+{
+    Input input = {0};
+    input.key = KEY_CHAR;
+    input.character = character;
+    dialog_confirm_overwrite(&fixture->app, input);
+}
+
+static void test_overwrite_yes(const char *base)
+{
+    Fixture fixture;
+    char source_file[PATH_MAX];
+    char target_file[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_file, fixture.source_directory, "a.txt");
+    join(target_file, fixture.target_directory, "a.txt");
+    write_text_file(source_file, "NEW");
+    write_text_file(target_file, "OLD");
+    fixture_load(&fixture);
+
+    panel_set_all_marked(&fixture.app.panels[0], true);
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    check(fixture.app.dialog.kind == DIALOG_OVERWRITE, "a clash opens the overwrite dialog");
+    answer_overwrite(&fixture, 'Y');
+    check(fixture.app.dialog.kind == DIALOG_NONE, "answering Y closes the dialog");
+    check(file_has_text(target_file, "NEW"), "answering Y overwrites the file");
+
+    fixture_close(&fixture);
+}
+
+static void test_overwrite_no_asks_again(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+    char source_b[PATH_MAX];
+    char target_a[PATH_MAX];
+    char target_b[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    join(source_b, fixture.source_directory, "b.txt");
+    join(target_a, fixture.target_directory, "a.txt");
+    join(target_b, fixture.target_directory, "b.txt");
+    write_text_file(source_a, "NEW-A");
+    write_text_file(source_b, "NEW-B");
+    write_text_file(target_a, "OLD-A");
+    write_text_file(target_b, "OLD-B");
+    fixture_load(&fixture);
+
+    panel_set_all_marked(&fixture.app.panels[0], true);
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    check(fixture.app.dialog.kind == DIALOG_OVERWRITE, "the first clash asks");
+    answer_overwrite(&fixture, 'N');
+    check(fixture.app.dialog.kind == DIALOG_OVERWRITE, "N does not answer for later files");
+    answer_overwrite(&fixture, 'Y');
+    check(file_has_text(target_a, "OLD-A"), "N keeps the first file");
+    check(file_has_text(target_b, "NEW-B"), "Y overwrites the second file");
+
+    fixture_close(&fixture);
+}
+
+static void test_overwrite_all(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+    char source_b[PATH_MAX];
+    char target_a[PATH_MAX];
+    char target_b[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    join(source_b, fixture.source_directory, "b.txt");
+    join(target_a, fixture.target_directory, "a.txt");
+    join(target_b, fixture.target_directory, "b.txt");
+    write_text_file(source_a, "NEW-A");
+    write_text_file(source_b, "NEW-B");
+    write_text_file(target_a, "OLD-A");
+    write_text_file(target_b, "OLD-B");
+    fixture_load(&fixture);
+
+    panel_set_all_marked(&fixture.app.panels[0], true);
+    fixture_start_copy(&fixture, fixture.target_directory);
+    answer_overwrite(&fixture, 'A');
+
+    check(fixture.app.dialog.kind == DIALOG_NONE, "A finishes the transfer");
+    check(file_has_text(target_a, "NEW-A"), "A overwrites the file it asked about");
+    check(file_has_text(target_b, "NEW-B"), "A overwrites the rest without asking");
+
+    fixture_close(&fixture);
+}
+
+static void test_copy_into_itself_is_refused(const char *base)
+{
+    Fixture fixture;
+    char source_file[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_file, fixture.source_directory, "a.txt");
+    write_text_file(source_file, "KEEP");
+    fixture_load(&fixture);
+
+    panel_set_all_marked(&fixture.app.panels[0], true);
+    fixture_start_copy(&fixture, fixture.source_directory);
+
+    check(fixture.app.dialog.kind == DIALOG_NONE, "copying onto itself opens no dialog");
+    check(file_has_text(source_file, "KEEP"), "copying onto itself keeps the content");
+
+    fixture_close(&fixture);
+}
+
+static void test_unmarked_copies_only_the_cursor(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+    char source_b[PATH_MAX];
+    char target_a[PATH_MAX];
+    char target_b[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    join(source_b, fixture.source_directory, "b.txt");
+    join(target_a, fixture.target_directory, "a.txt");
+    join(target_b, fixture.target_directory, "b.txt");
+    write_text_file(source_a, "A");
+    write_text_file(source_b, "B");
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "a.txt");
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    check(file_has_text(target_a, "A"), "the entry under the cursor is copied");
+    check(!path_is_file(target_b), "nothing else is copied when nothing is marked");
+
+    fixture_close(&fixture);
+}
+
+static void test_target_panel_and_status(const char *base)
+{
+    Fixture fixture;
+    char source_file[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_file, fixture.source_directory, "a.txt");
+    write_text_file(source_file, "A");
+    fixture_load(&fixture);
+
+    size_t before = fixture.app.panels[1].entry_count;
+    panel_set_all_marked(&fixture.app.panels[0], true);
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    check(fixture.app.panels[1].entry_count == before + 1u, "the target panel is refreshed");
+    check(fixture.app.panels[0].status[0] != '\0', "the result line survives the refresh");
+
+    fixture_close(&fixture);
+}
+
+/* A listing far larger than a screen. This size does not by itself prove the
+ * transfer is a loop — a per-entry stack frame needs about 20,000 entries to
+ * overflow — but it keeps the walk honest at a cost CTest can pay. */
+static void test_large_listing(const char *base)
+{
+    Fixture fixture;
+    char file[PATH_MAX];
+    const int count = 4000;
+
+    fixture_open(&fixture, base);
+    for (int index = 0; index < count; ++index) {
+        snprintf(file, sizeof(file), "%s/f%04d.txt", fixture.source_directory, index);
+        write_text_file(file, "x");
+    }
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "f3999.txt");
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    join(file, fixture.target_directory, "f3999.txt");
+    check(file_has_text(file, "x"), "a large listing still copies the cursor entry");
+
+    fixture_close(&fixture);
+}
+
+static void test_marked_delete(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+    char source_b[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    join(source_b, fixture.source_directory, "b.txt");
+    write_text_file(source_a, "A");
+    write_text_file(source_b, "B");
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "a.txt");
+    panel_toggle_marked(&fixture.app.panels[0]); /* marks a.txt, steps down */
+    panel_toggle_marked(&fixture.app.panels[0]); /* marks b.txt */
+    dialog_open_delete(&fixture.app, &fixture.app.panels[0]);
+
+    check(strcmp(fixture.app.dialog.text, "2 marked items") == 0,
+          "the delete prompt names the marked set");
+    dialog_confirm_delete(&fixture.app);
+    check(!path_is_file(source_a) && !path_is_file(source_b),
+          "delete removes every marked entry");
+    check(fixture.app.panels[0].status[0] != '\0',
+          "the delete result line survives the refresh");
+
+    fixture_close(&fixture);
 }
 
 int main(int argument_count, char **arguments)
@@ -37,107 +377,26 @@ int main(int argument_count, char **arguments)
     if (argument_count != 2) {
         return 2;
     }
-    int failures = 0;
+
     char base[PATH_MAX];
-    char src_dir[PATH_MAX];
-    char dst_dir[PATH_MAX];
-    snprintf(base, sizeof(base), "%s/copy-test", arguments[1]);
-    snprintf(src_dir, sizeof(src_dir), "%s/copy-test/src", arguments[1]);
-    snprintf(dst_dir, sizeof(dst_dir), "%s/copy-test/dst", arguments[1]);
-
-    /* Fresh tree. */
+    join(base, arguments[1], "copy-test");
     (void)remove_entry(base);
-    if (TEST_MKDIR(base) != 0 && errno != EEXIST) {
-        perror("mkdir base");
-        return 1;
-    }
-    if (TEST_MKDIR(src_dir) != 0 && errno != EEXIST) {
-        perror("mkdir src");
-        return 1;
-    }
-    if (TEST_MKDIR(dst_dir) != 0 && errno != EEXIST) {
-        perror("mkdir dst");
-        return 1;
-    }
+    make_dir(base);
 
-    /* A small file and a nested file to copy. */
-    char src_file[PATH_MAX];
-    char dst_file[PATH_MAX];
-    char nested[PATH_MAX];
-    char nested_src[PATH_MAX];
-    char nested_dst[PATH_MAX];
-    snprintf(src_file, sizeof(src_file), "%s/a.txt", src_dir);
-    snprintf(dst_file, sizeof(dst_file), "%s/a.txt", dst_dir);
-    snprintf(nested, sizeof(nested), "%s/sub", src_dir);
-    snprintf(nested_src, sizeof(nested_src), "%s/inner.txt", nested);
-    snprintf(nested_dst, sizeof(nested_dst), "%s/sub/inner.txt", dst_dir);
+    test_copy_move_remove(base);
+    test_overwrite_yes(base);
+    test_overwrite_no_asks_again(base);
+    test_overwrite_all(base);
+    test_copy_into_itself_is_refused(base);
+    test_unmarked_copies_only_the_cursor(base);
+    test_target_panel_and_status(base);
+    test_large_listing(base);
+    test_marked_delete(base);
 
-    if (!write_text_file(src_file, "hello")) {
-        perror("fopen src_file");
-        return 1;
-    }
-    if (TEST_MKDIR(nested) != 0 && errno != EEXIST) {
-        perror("mkdir nested");
-        return 1;
-    }
-    if (!write_text_file(nested_src, "world")) {
-        perror("fopen nested_src");
-        return 1;
-    }
-
-    /* Copy a single file. */
-    if (!copy_entry(src_file, dst_file)) {
-        printf("FAIL: copy_entry single file\n");
-        ++failures;
-    }
-    if (!path_is_file(dst_file)) {
-        printf("FAIL: copied file missing\n");
-        ++failures;
-    }
-
-    /* Copy a directory tree. */
-    if (!copy_entry(src_dir, dst_dir)) {
-        printf("FAIL: copy_entry dir\n");
-        ++failures;
-    }
-    if (!path_is_file(nested_dst)) {
-        printf("FAIL: nested copy missing\n");
-        ++failures;
-    }
-
-    /* Move the single file (copy then delete). */
-    char moved_file[PATH_MAX];
-    snprintf(moved_file, sizeof(moved_file), "%s/moved.txt", dst_dir);
-    if (!move_entry(src_file, moved_file)) {
-        printf("FAIL: move_entry\n");
-        ++failures;
-    }
-    if (!path_is_file(moved_file)) {
-        printf("FAIL: moved file missing\n");
-        ++failures;
-    }
-    if (path_is_file(src_file)) {
-        printf("FAIL: source not removed after move\n");
-        ++failures;
-    }
-
-    /* Delete the moved file. */
-    if (!remove_entry(moved_file)) {
-        printf("FAIL: remove_entry\n");
-        ++failures;
-    }
-    if (path_is_file(moved_file)) {
-        printf("FAIL: removed file still present\n");
-        ++failures;
-    }
-
-    /* Cleanup. */
-    (void)remove_entry(dst_dir);
-    (void)remove_entry(src_dir);
     (void)remove_entry(base);
 
     if (failures == 0) {
-        printf("copy/move/delete smoke test: OK\n");
+        printf("copy/move/delete checks: OK\n");
     }
     return failures == 0 ? 0 : 1;
 }

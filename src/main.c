@@ -114,11 +114,12 @@ typedef struct {
 #endif
     size_t load_index;
     EntryKind kind;
-    bool size_known;
-    bool executable;
-    bool hidden;
-    bool system_file;
-    bool marked;
+    /* Bit fields: one entry per listed file, so every byte counts in embedded. */
+    bool size_known : 1;
+    bool executable : 1;
+    bool hidden : 1;
+    bool system_file : 1;
+    bool marked : 1;
 } FileEntry;
 
 #if !TINYFM_EMBEDDED_PROFILE
@@ -209,12 +210,15 @@ typedef struct {
 } Dialog;
 
 #if !TINYFM_EMBEDDED_PROFILE
+/* A copy or move in progress. It pauses whenever an overwrite needs an answer,
+ * so the state must survive between key presses. */
 typedef struct {
     bool move;
     size_t index;
     size_t marked_count;
-    bool overwrite_all;
-    bool overwrite_skip;
+    size_t done_count;
+    bool overwrite_all;     /* "A": overwrite this one and every later one */
+    bool overwrite_current; /* "Y": overwrite the entry at index only */
     char target_directory[PATH_MAX];
 } Transfer;
 #endif
@@ -819,28 +823,6 @@ static size_t panel_marked_count(const Panel *panel)
         }
     }
     return count;
-}
-
-static FileEntry *panel_selected_entry(Panel *panel);
-
-static void panel_toggle_marked(Panel *panel)
-{
-    FileEntry *entry = panel_selected_entry(panel);
-    if (entry != NULL && entry->kind != ENTRY_PARENT) {
-        entry->marked = !entry->marked;
-        if (panel->selected + 1u < panel->entry_count) {
-            ++panel->selected;
-        }
-    }
-}
-
-static void panel_set_all_marked(Panel *panel, bool marked)
-{
-    for (size_t index = 0; index < panel->entry_count; ++index) {
-        if (panel->entries[index].kind == ENTRY_FILE) {
-            panel->entries[index].marked = marked;
-        }
-    }
 }
 
 static bool panel_add_entry(Panel *panel, FileEntry entry)
@@ -1466,6 +1448,27 @@ static void panel_destroy(Panel *panel)
 static FileEntry *panel_selected_entry(Panel *panel)
 {
     return panel->selected < panel->entry_count ? &panel->entries[panel->selected] : NULL;
+}
+
+static void panel_toggle_marked(Panel *panel)
+{
+    FileEntry *entry = panel_selected_entry(panel);
+    if (entry != NULL && entry->kind != ENTRY_PARENT) {
+        entry->marked = !entry->marked;
+        if (panel->selected + 1u < panel->entry_count) {
+            ++panel->selected;
+        }
+    }
+}
+
+/* Marks the same set Insert can reach, so both keys agree. */
+static void panel_set_all_marked(Panel *panel, bool marked)
+{
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        if (panel->entries[index].kind != ENTRY_PARENT) {
+            panel->entries[index].marked = marked;
+        }
+    }
 }
 
 static bool panel_join_name(Panel *panel, const char *name, char *output, size_t capacity)
@@ -3406,6 +3409,44 @@ static bool remove_entry(const char *path)
 }
 
 #if !TINYFM_EMBEDDED_PROFILE
+/* True when child is parent itself or sits below it. Both must be canonical.
+ * Copying a path into itself would truncate the file or recurse for ever. */
+static bool path_is_within(const char *parent, const char *child)
+{
+    size_t length = strlen(parent);
+    if (length == 0) {
+        return false;
+    }
+    while (length > 1u && (parent[length - 1u] == '/' || parent[length - 1u] == '\\')) {
+        --length;
+    }
+
+    for (size_t index = 0; index < length; ++index) {
+#ifdef _WIN32
+        char left = (char)tolower((unsigned char)parent[index]);
+        char right = (char)tolower((unsigned char)child[index]);
+        left = left == '/' ? '\\' : left;
+        right = right == '/' ? '\\' : right;
+#else
+        char left = parent[index];
+        char right = child[index];
+#endif
+        if (right == '\0' || left != right) {
+            return false;
+        }
+    }
+
+    /* A parent that is just a root ("/" or "C:\") already ends on a separator. */
+    return parent[length - 1u] == '/' || parent[length - 1u] == '\\' ||
+           child[length] == '\0' || child[length] == '/' || child[length] == '\\';
+}
+
+static bool path_exists(const char *path)
+{
+    struct stat metadata;
+    return stat(path, &metadata) == 0;
+}
+
 static bool copy_entry(const char *source, const char *destination)
 {
     struct stat metadata;
@@ -3545,6 +3586,14 @@ static void dialog_open_delete(App *app, Panel *panel)
 {
     if (panel_in_zip(panel)) {
         panel_set_status(panel, "Read-only inside zip");
+        return;
+    }
+
+    /* Marked entries win over the cursor, so the prompt must name them. */
+    size_t marked = panel_marked_count(panel);
+    if (marked > 0) {
+        dialog_open(app, DIALOG_DELETE);
+        snprintf(app->dialog.text, sizeof(app->dialog.text), "%zu marked items", marked);
         return;
     }
 
@@ -3709,31 +3758,38 @@ static void dialog_confirm_delete(App *app)
 {
     Panel *panel = &app->panels[app->active_panel];
 
-    size_t count = panel_marked_count(panel);
-    if (count > 0) {
-        bool failed = false;
-        char failed_name[DIALOG_TEXT_CAPACITY] = "";
+    size_t marked = panel_marked_count(panel);
+    if (marked > 0) {
+        char status[STATUS_CAPACITY] = "";
+        size_t done = 0;
         for (size_t index = 0; index < panel->entry_count; ++index) {
             FileEntry *entry = &panel->entries[index];
             if (entry->kind == ENTRY_PARENT || !entry->marked) {
                 continue;
             }
             char full_path[PATH_MAX];
-            if (!panel_join_name(panel, entry->name, full_path, sizeof(full_path)) ||
-                !remove_entry(full_path)) {
-                failed = true;
-                snprintf(failed_name, sizeof(failed_name), "%s", entry->name);
+            if (!path_join(full_path, sizeof(full_path), panel->path, entry->name)) {
+                snprintf(status, sizeof(status), "Path is too long");
                 break;
             }
+            if (!remove_entry(full_path)) {
+                snprintf(status, sizeof(status), "Cannot delete %s: %s",
+                         entry->name, strerror(errno));
+                break;
+            }
+            ++done;
         }
-        if (failed) {
-            panel_set_status(panel, "Cannot delete %s: %s", failed_name, strerror(errno));
-        } else {
-            panel_set_status(panel, "Deleted %zu items", count);
+        if (status[0] == '\0') {
+            snprintf(status, sizeof(status), "Deleted %zu items", done);
         }
+
+        size_t selected_index = panel->selected;
         dialog_close(app);
-        refresh_panels_at_path(app, panel->path);
-        panel->selected = 0;
+        refresh_panels_at_path(app, panel->path); /* A refresh clears the status. */
+        panel->selected = panel->entry_count == 0 ? 0
+                        : (selected_index < panel->entry_count ? selected_index
+                                                               : panel->entry_count - 1u);
+        panel_set_status(panel, "%s", status);
         return;
     }
 
@@ -3780,7 +3836,7 @@ static void dialog_open_copy_move(App *app, DialogKind kind)
     }
 #endif
     if (panel_marked_count(panel) == 0 && panel_selected_entry(panel) == NULL) {
-        panel_set_status(panel, "Nothing to copy");
+        panel_set_status(panel, "Nothing to %s", kind == DIALOG_MOVE ? "move" : "copy");
         return;
     }
 
@@ -3789,78 +3845,106 @@ static void dialog_open_copy_move(App *app, DialogKind kind)
     snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", target->path);
 }
 
-static void transfer_advance(App *app)
+/* Marked entries win over the cursor, the same rule delete uses. */
+static bool transfer_wants_entry(const Panel *panel, const Transfer *transfer, size_t index)
+{
+    if (panel->entries[index].kind == ENTRY_PARENT) {
+        return false;
+    }
+    return transfer->marked_count > 0 ? panel->entries[index].marked
+                                      : index == panel->selected;
+}
+
+/* Both panels can show a directory the transfer touched, so refresh by path.
+ * The status must come last: a refresh clears it. */
+static void transfer_finish(App *app, const char *status)
+{
+    Panel *panel = &app->panels[app->active_panel];
+    char source_directory[PATH_MAX];
+    char target_directory[PATH_MAX];
+    snprintf(source_directory, sizeof(source_directory), "%s", panel->path);
+    snprintf(target_directory, sizeof(target_directory), "%s",
+             app->transfer.target_directory);
+
+    dialog_close(app);
+    refresh_panels_at_path(app, source_directory);
+    refresh_panels_at_path(app, target_directory);
+    panel_set_status(panel, "%s", status);
+}
+
+/* Runs the transfer until it ends or an overwrite needs an answer. On a pause
+ * index still points at the unfinished entry, so the answer resumes on it. */
+static void transfer_run(App *app)
 {
     Panel *panel = &app->panels[app->active_panel];
     Transfer *transfer = &app->transfer;
+    char status[STATUS_CAPACITY] = "";
 
-    if (transfer->index >= panel->entry_count) {
-        if (transfer->marked_count > 0) {
-            panel_set_status(panel, "%s %zu items to %s",
-                             transfer->move ? "Moved" : "Copied",
-                             transfer->marked_count,
-                             transfer->target_directory);
+    while (transfer->index < panel->entry_count) {
+        if (!transfer_wants_entry(panel, transfer, transfer->index)) {
+            ++transfer->index;
+            continue;
         }
-        dialog_close(app);
-        refresh_panels_at_path(app, panel->path);
-        panel->selected = 0;
-        return;
+
+        FileEntry *entry = &panel->entries[transfer->index];
+        char source_path[PATH_MAX];
+        char destination_path[PATH_MAX];
+        if (!path_join(source_path, sizeof(source_path), panel->path, entry->name) ||
+            !path_join(destination_path,
+                       sizeof(destination_path),
+                       transfer->target_directory,
+                       entry->name)) {
+            snprintf(status, sizeof(status), "Path is too long");
+            break;
+        }
+
+        if (path_is_within(source_path, destination_path)) {
+            snprintf(status, sizeof(status), "Cannot %s %s into itself",
+                     transfer->move ? "move" : "copy", entry->name);
+            break;
+        }
+
+        if (!transfer->overwrite_all && !transfer->overwrite_current &&
+            path_exists(destination_path)) {
+            dialog_open(app, DIALOG_OVERWRITE);
+            snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", entry->name);
+            return;
+        }
+
+        if (transfer->move ? !move_entry(source_path, destination_path)
+                           : !copy_entry(source_path, destination_path)) {
+            snprintf(status, sizeof(status), "Cannot %s %s: %s",
+                     transfer->move ? "move" : "copy", entry->name, strerror(errno));
+            break;
+        }
+
+        transfer->overwrite_current = false;
+        ++transfer->done_count;
+        ++transfer->index;
     }
 
-    FileEntry *entry = &panel->entries[transfer->index++];
-    if (entry->kind == ENTRY_PARENT || (!entry->marked && transfer->marked_count > 0)) {
-        transfer_advance(app);
-        return;
+    if (status[0] == '\0') {
+        snprintf(status, sizeof(status), "%s %zu items to %s",
+                 transfer->move ? "Moved" : "Copied",
+                 transfer->done_count,
+                 transfer->target_directory);
     }
-
-    char source_path[PATH_MAX];
-    char destination_path[PATH_MAX];
-    if (!panel_join_name(panel, entry->name, source_path, sizeof(source_path)) ||
-        !path_join(destination_path,
-                   sizeof(destination_path),
-                   transfer->target_directory,
-                   entry->name)) {
-        panel_set_status(panel, "Path is too long");
-        dialog_close(app);
-        return;
-    }
-
-    struct stat destination_metadata;
-    const bool destination_exists = stat(destination_path, &destination_metadata) == 0;
-
-    if (destination_exists && !transfer->overwrite_all && !transfer->overwrite_skip) {
-        dialog_open(app, DIALOG_OVERWRITE);
-        snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", entry->name);
-        return;
-    }
-    if (destination_exists && transfer->overwrite_skip) {
-        transfer_advance(app);
-        return;
-    }
-
-    if (transfer->move ? !move_entry(source_path, destination_path)
-                       : !copy_entry(source_path, destination_path)) {
-        panel_set_status(panel, "Cannot %s %s: %s",
-                         transfer->move ? "move" : "copy",
-                         entry->name,
-                         strerror(errno));
-        dialog_close(app);
-        return;
-    }
-
-    transfer_advance(app);
+    transfer_finish(app, status);
 }
 
 static void dialog_confirm_copy_move(App *app, bool move)
 {
     Panel *panel = &app->panels[app->active_panel];
 
+    char requested[PATH_MAX];
     char target_directory[PATH_MAX];
-    snprintf(target_directory, sizeof(target_directory), "%s", app->dialog.text);
+    snprintf(requested, sizeof(requested), "%s", app->dialog.text);
     dialog_close(app);
 
     struct stat target_metadata;
-    if (target_directory[0] == '\0' || stat(target_directory, &target_metadata) != 0 ||
+    if (requested[0] == '\0' ||
+        !canonicalize_path(requested, target_directory, sizeof(target_directory)) ||
+        stat(target_directory, &target_metadata) != 0 ||
         !S_ISDIR(target_metadata.st_mode)) {
         panel_set_status(panel, "Target is not a directory");
         return;
@@ -3880,33 +3964,40 @@ static void dialog_confirm_copy_move(App *app, bool move)
 
     snprintf(transfer->target_directory, sizeof(transfer->target_directory), "%s",
              target_directory);
-    transfer_advance(app);
+    transfer_run(app);
+}
+
+static void transfer_cancel(App *app)
+{
+    char status[STATUS_CAPACITY];
+    snprintf(status, sizeof(status), "%s stopped after %zu items",
+             app->transfer.move ? "Move" : "Copy", app->transfer.done_count);
+    transfer_finish(app, status);
 }
 
 static void dialog_confirm_overwrite(App *app, Input input)
 {
-    if (input.key == KEY_CHAR) {
-        char choice = (char)toupper((unsigned char)input.character);
-        if (choice == 'Y') {
-            app->transfer.overwrite_all = false;
-            dialog_close(app);
-            transfer_advance(app);
-            return;
-        }
-        if (choice == 'N') {
-            app->transfer.overwrite_all = false;
-            app->transfer.overwrite_skip = true;
-            dialog_close(app);
-            transfer_advance(app);
-            return;
-        }
-        if (choice == 'A') {
-            app->transfer.overwrite_all = true;
-            dialog_close(app);
-            transfer_advance(app);
-            return;
-        }
+    Transfer *transfer = &app->transfer;
+    if (input.key != KEY_CHAR) {
+        return;
     }
+
+    switch (toupper((unsigned char)input.character)) {
+        case 'A':
+            transfer->overwrite_all = true;
+            break;
+        case 'Y':
+            transfer->overwrite_current = true;
+            break;
+        case 'N':
+            ++transfer->index; /* Skip this entry only; later clashes ask again. */
+            break;
+        default:
+            return;
+    }
+
+    dialog_close(app);
+    transfer_run(app);
 }
 #endif
 
@@ -4032,7 +4123,7 @@ static void handle_dialog_key(App *app, Input input)
 #if !TINYFM_EMBEDDED_PROFILE
     if (app->dialog.kind == DIALOG_OVERWRITE) {
         if (input.key == KEY_ESCAPE || input.key == KEY_F10) {
-            dialog_close(app);
+            transfer_cancel(app); /* Already-copied entries still need a refresh. */
             return;
         }
         dialog_confirm_overwrite(app, input);

@@ -874,8 +874,10 @@ bool terminal_enter_ui(Terminal *terminal)
         return false;
     }
 
+    /* "\x1b=" is application keypad mode: it is the only way to tell grey
+     * plus and minus apart from the plain characters. */
     static const char enter_sequence[] =
-        "\x1b[?1049h\x1b[?25l\x1b[H\x1b]0;tinyfm — C23 two-panel file manager\x07";
+        "\x1b[?1049h\x1b[?25l\x1b=\x1b[H\x1b]0;tinyfm — C23 two-panel file manager\x07";
     if (!write_all(enter_sequence, sizeof(enter_sequence) - 1)) {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &terminal->original_termios);
         return false;
@@ -892,7 +894,7 @@ void terminal_leave_ui(Terminal *terminal)
         return;
     }
 
-    static const char leave_sequence[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    static const char leave_sequence[] = "\x1b[0m\x1b[?25h\x1b>\x1b[?1049l";
     write_all(leave_sequence, sizeof(leave_sequence) - 1);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &terminal->original_termios);
     terminal->ui_active = false;
@@ -1131,6 +1133,18 @@ static bool map_cursor_letter(int letter, Input *input)
     }
 }
 
+/* Application keypad mode sends letters where the key prints a character. */
+static char keypad_character(int letter)
+{
+    switch (letter) {
+        case 'j': return '*';
+        case 'l': return ',';
+        case 'n': return '.';
+        case 'o': return '/';
+        default: return letter >= 'p' && letter <= 'y' ? (char)('0' + letter - 'p') : '\0';
+    }
+}
+
 static void read_escape_sequence(Input *input)
 {
     if (!byte_available(20)) {
@@ -1160,14 +1174,23 @@ static void read_escape_sequence(Input *input)
         if (map_cursor_letter(third, input)) {
             return;
         }
+        /* SS3 P Q R S is F1 to F4; the keypad sends lower-case letters. */
         if (third == 'Q') {
             input->key = KEY_F2;
         } else if (third == 'R') {
             input->key = KEY_F3;
-        } else if (third == 'S') {
-            input->key = KEY_F5;
-        } else if (third == 'T') {
-            input->key = KEY_F6;
+        } else if (third == 'M') {
+            input->key = KEY_ENTER;
+        } else if (third == 'k') {
+            input->key = KEY_MARK_ALL; /* grey + */
+        } else if (third == 'm') {
+            input->key = KEY_UNMARK_ALL; /* grey - */
+        } else {
+            char typed = keypad_character(third);
+            if (typed != '\0') {
+                input->key = KEY_CHAR;
+                input->character = typed;
+            }
         }
         return;
     }
@@ -1202,7 +1225,6 @@ static void read_escape_sequence(Input *input)
                 switch (number) {
                     case 11: input->key = KEY_ALT_F1; return;
                     case 12: input->key = KEY_ALT_F2; return;
-                    case 2: input->key = KEY_MARK_ALL; return;
                     default: return;
                 }
             }
@@ -1224,7 +1246,6 @@ static void read_escape_sequence(Input *input)
                 case 4:
                 case 8: input->key = KEY_END; return;
                 case 2: input->key = KEY_MARK; return;
-                case 3: input->key = KEY_UNMARK_ALL; return;
                 case 5: input->key = KEY_PAGE_UP; return;
                 case 6: input->key = KEY_PAGE_DOWN; return;
                 case 15: input->key = KEY_F5; return;
