@@ -1191,8 +1191,6 @@ static void read_escape_sequence(Input *input)
             input->key = KEY_F3;
         } else if (third == 'S') {
             input->key = KEY_F4;
-        } else if (third == 'S') {
-            input->key = KEY_F4;
         } else if (third == 'M') {
             input->key = KEY_ENTER;
         } else if (third == 'k') {
