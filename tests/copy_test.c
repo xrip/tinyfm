@@ -467,6 +467,79 @@ static void test_large_listing(const char *base)
     fixture_close(&fixture);
 }
 
+/* FAR paints a marked entry yellow and keeps that yellow under the cursor. */
+static void test_marked_colours(void)
+{
+    FileEntry file = {.kind = ENTRY_FILE};
+    FileEntry marked = {.kind = ENTRY_FILE, .marked = true};
+
+    check(entry_row_style(&marked, false).foreground == COLOR_BRIGHT_YELLOW,
+          "a marked entry is yellow");
+    check(entry_row_style(&marked, false).background == COLOR_BLUE,
+          "a marked entry keeps the panel background");
+    check(entry_row_style(&marked, true).foreground == COLOR_BRIGHT_YELLOW,
+          "a marked entry stays yellow under the cursor");
+    check(entry_row_style(&marked, true).background == COLOR_CYAN,
+          "the cursor still shows its background on a marked entry");
+    check(entry_row_style(&file, true).foreground == STYLE_SELECTED.foreground,
+          "an unmarked entry under the cursor is unchanged");
+}
+
+/* FAR reports the marked set in the panel footer and paints it yellow. */
+static void test_marked_summary(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+    char source_b[PATH_MAX];
+    char summary[STATUS_CAPACITY];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    join(source_b, fixture.source_directory, "b.txt");
+    write_text_file(source_a, "12345");
+    write_text_file(source_b, "678");
+    fixture_load(&fixture);
+
+    Panel *panel = &fixture.app.panels[0];
+    check(!format_panel_summary(panel, summary, sizeof(summary)),
+          "an unmarked panel reports its total, not a mark total");
+
+    panel_select_name(panel, "a.txt");
+    panel_toggle_marked(panel);
+    check(format_panel_summary(panel, summary, sizeof(summary)),
+          "a marked panel reports the marked set");
+    check(strstr(summary, "1 marked") != NULL, "the footer counts the marked set");
+    check(panel_marked_size(panel) == 5, "the footer adds up the marked bytes");
+
+    /* Insert steps down, so a second press marks the next entry. */
+    panel_toggle_marked(panel);
+    check(panel_marked_count(panel) == 2, "Insert steps down to the next entry");
+
+    fixture_close(&fixture);
+}
+
+/* FAR steps the cursor down on "..", it just does not mark it. */
+static void test_mark_skips_parent(const char *base)
+{
+    Fixture fixture;
+    char source_a[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(source_a, fixture.source_directory, "a.txt");
+    write_text_file(source_a, "A");
+    fixture_load(&fixture);
+
+    Panel *panel = &fixture.app.panels[0];
+    panel->selected = 0; /* ".." sits first. */
+    check(panel->entries[0].kind == ENTRY_PARENT, "the first entry is the parent");
+
+    panel_toggle_marked(panel);
+    check(panel_marked_count(panel) == 0, "the parent entry cannot be marked");
+    check(panel->selected == 1, "the cursor still steps down from the parent");
+
+    fixture_close(&fixture);
+}
+
 static void test_marked_delete(const char *base)
 {
     Fixture fixture;
@@ -521,6 +594,9 @@ int main(int argument_count, char **arguments)
     test_overwrite_all(base);
     test_unmarked_copies_only_the_cursor(base);
     test_large_listing(base);
+    test_marked_colours();
+    test_marked_summary(base);
+    test_mark_skips_parent(base);
     test_marked_delete(base);
 #endif
 

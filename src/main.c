@@ -266,7 +266,9 @@ static const Style STYLE_ARCHIVE = {COLOR_LIGHT_RED, COLOR_BLUE};
 static const Style STYLE_TEMPORARY = {COLOR_YELLOW, COLOR_BLUE};
 static const Style STYLE_HIDDEN = {COLOR_CYAN, COLOR_BLUE};
 static const Style STYLE_SELECTED = {COLOR_BLACK, COLOR_CYAN};
-static const Style STYLE_MARKED = {COLOR_WHITE, COLOR_RED};
+/* FAR marks in yellow and keeps that yellow under the cursor. */
+static const Style STYLE_MARKED = {COLOR_BRIGHT_YELLOW, COLOR_BLUE};
+static const Style STYLE_MARKED_SELECTED = {COLOR_BRIGHT_YELLOW, COLOR_CYAN};
 static const Style STYLE_COMMAND = {COLOR_WHITE, COLOR_BLACK};
 static const Style STYLE_KEY_NUMBER = {COLOR_WHITE, COLOR_BLACK};
 static const Style STYLE_KEY_LABEL = {COLOR_BLACK, COLOR_CYAN};
@@ -842,6 +844,24 @@ static size_t panel_marked_count(const Panel *panel)
         }
     }
     return count;
+#endif
+}
+
+/* FAR reports what the marked set adds up to, not just how many entries. */
+static int64_t panel_marked_size(const Panel *panel)
+{
+#if TINYFM_EMBEDDED_PROFILE
+    (void)panel;
+    return 0;
+#else
+    int64_t total = 0;
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        const FileEntry *entry = &panel->entries[index];
+        if (entry->kind != ENTRY_PARENT && entry->marked && entry->size_known) {
+            total += entry->size;
+        }
+    }
+    return total;
 #endif
 }
 
@@ -1474,11 +1494,15 @@ static FileEntry *panel_selected_entry(Panel *panel)
 static void panel_toggle_marked(Panel *panel)
 {
     FileEntry *entry = panel_selected_entry(panel);
-    if (entry != NULL && entry->kind != ENTRY_PARENT) {
+    if (entry == NULL) {
+        return;
+    }
+    if (entry->kind != ENTRY_PARENT) {
         entry->marked = !entry->marked;
-        if (panel->selected + 1u < panel->entry_count) {
-            ++panel->selected;
-        }
+    }
+    /* FAR steps down even on "..", so a held Insert runs down the list. */
+    if (panel->selected + 1u < panel->entry_count) {
+        ++panel->selected;
     }
 }
 
@@ -1842,6 +1866,16 @@ static Style entry_style(const FileEntry *entry)
     return STYLE_FILE;
 }
 
+/* FAR's panel rule: a mark stays yellow even with the cursor on it, so the
+ * mark outranks the cursor and the cursor outranks the type colour. */
+static Style entry_row_style(const FileEntry *entry, bool selected)
+{
+    if (entry->marked) {
+        return selected ? STYLE_MARKED_SELECTED : STYLE_MARKED;
+    }
+    return selected ? STYLE_SELECTED : entry_style(entry);
+}
+
 static int panel_column_count(int panel_width)
 {
     return panel_width >= 54 ? 2 : 1;
@@ -1987,20 +2021,12 @@ static void draw_panel_entries(Screen *screen,
             if (entry_index < panel->entry_count) {
                 const FileEntry *entry = &panel->entries[entry_index];
                 bool selected = active && entry_index == panel->selected;
-                Style style;
-                if (selected) {
-                    style = STYLE_SELECTED;
-                } else if (entry->marked) {
-                    style = STYLE_MARKED;
-                } else {
-                    style = entry_style(entry);
-                }
                 screen_fit_text(screen,
                                 cell_start,
                                 screen_row,
                                 entry->name,
                                 cell_width,
-                                style);
+                                entry_row_style(entry, selected));
             } else {
                 screen_fill_rect(screen,
                                  cell_start,
@@ -2048,32 +2074,30 @@ static void format_selected_metadata(const FileEntry *entry,
     }
 }
 
-static void format_panel_summary(const Panel *panel, char *output, size_t capacity)
+/* True when the line describes the marked set, which FAR paints yellow. */
+static bool format_panel_summary(const Panel *panel, char *output, size_t capacity)
 {
     if (panel->status[0] != '\0') {
         snprintf(output, capacity, "%s", panel->status);
-        return;
+        return false;
     }
 
     char total_size[32];
-    format_compact_size(panel->total_file_size, total_size, sizeof(total_size));
     size_t marked = panel_marked_count(panel);
     if (marked > 0) {
-        snprintf(output,
-                 capacity,
-                 "%s (%zu files %zu folders, %zu marked)",
-                 total_size,
-                 panel->file_count,
-                 panel->directory_count,
-                 marked);
-        return;
+        format_compact_size(panel_marked_size(panel), total_size, sizeof(total_size));
+        snprintf(output, capacity, "%s in %zu marked", total_size, marked);
+        return true;
     }
+
+    format_compact_size(panel->total_file_size, total_size, sizeof(total_size));
     snprintf(output,
              capacity,
              "%s (%zu files %zu folders)",
              total_size,
              panel->file_count,
              panel->directory_count);
+    return false;
 }
 
 static void draw_panel_footer(Screen *screen,
@@ -2131,7 +2155,8 @@ static void draw_panel_footer(Screen *screen,
     draw_border_line(screen, bottom_row, x, width, 1, U'╚', U'═', U'╝', U'═');
 
     char summary[STATUS_CAPACITY];
-    format_panel_summary(panel, summary, sizeof(summary));
+    const bool summary_is_marked = format_panel_summary(panel, summary, sizeof(summary));
+    const Style summary_style = summary_is_marked ? STYLE_MARKED : STYLE_BORDER;
     int summary_limit = width - 4;
     int summary_width = utf8_width(summary);
     if (summary_width > summary_limit) {
@@ -2146,13 +2171,13 @@ static void draw_panel_footer(Screen *screen,
                      summary_field_width,
                      1,
                      ' ',
-                     STYLE_BORDER);
+                     summary_style);
     screen_draw_text(screen,
                      summary_x + 1,
                      bottom_row,
                      summary,
                      summary_width,
-                     STYLE_BORDER);
+                     summary_style);
 }
 
 static void draw_panel(Screen *screen,
@@ -2305,6 +2330,23 @@ static int drive_items_per_row(int dialog_width)
 {
     int per_row = (dialog_width - 4) / DRIVE_ITEM_WIDTH;
     return per_row < 1 ? 1 : per_row;
+}
+
+/* FAR always names what it is about to act on, so the prompt does too. */
+static void format_transfer_prompt(const App *app,
+                                   const char *verb,
+                                   char *output,
+                                   size_t capacity)
+{
+    const Panel *panel = &app->panels[app->active_panel];
+    size_t marked = panel_marked_count(panel);
+    if (marked > 0) {
+        snprintf(output, capacity, "%s %zu marked items to", verb, marked);
+    } else if (panel->selected < panel->entry_count) {
+        snprintf(output, capacity, "%s %s to", verb, panel->entries[panel->selected].name);
+    } else {
+        snprintf(output, capacity, "%s to", verb);
+    }
 }
 
 /* Only some dialogs take typed text. Embedded copy and move do not: they
@@ -2476,6 +2518,7 @@ static void draw_dialog(Screen *screen,
     const char *title;
     const char *prompt;
     const char *hint;
+    char transfer_prompt[DIALOG_TEXT_CAPACITY];
     const bool has_input = dialog_takes_text(app->dialog.kind);
     const bool has_detail = !has_input &&
                             (app->dialog.kind == DIALOG_DELETE ||
@@ -2495,15 +2538,19 @@ static void draw_dialog(Screen *screen,
             hint = "Enter - Delete   Esc - Cancel";
             break;
         case DIALOG_COPY:
-            title = "Copy";
-            prompt = has_input ? "Copy to directory" : "Copy to the other panel";
-            hint = "Enter - Copy   Esc - Cancel";
+        case DIALOG_MOVE: {
+            const bool move = app->dialog.kind == DIALOG_MOVE;
+            title = move ? "Move" : "Copy";
+            hint = move ? "Enter - Move   Esc - Cancel" : "Enter - Copy   Esc - Cancel";
+            if (has_input) {
+                format_transfer_prompt(app, title, transfer_prompt, sizeof(transfer_prompt));
+                prompt = transfer_prompt;
+            } else {
+                /* No input, so the detail line below names the entry. */
+                prompt = move ? "Move to the other panel" : "Copy to the other panel";
+            }
             break;
-        case DIALOG_MOVE:
-            title = "Move";
-            prompt = has_input ? "Move to directory" : "Move to the other panel";
-            hint = "Enter - Move   Esc - Cancel";
-            break;
+        }
         case DIALOG_OVERWRITE:
             title = "Overwrite";
             prompt = "File already exists";
