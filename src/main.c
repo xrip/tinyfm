@@ -59,6 +59,10 @@
 #define PANEL_NAME_BYTES 2048u
 #define ROOT_CAPACITY 8
 #define ROOT_PATH_CAPACITY 16
+/* One copy buffer at a time, sized for a 6 KiB stack. A level of the tree
+ * walk costs about 240 bytes there, so 12 levels stay well inside it. */
+#define COPY_BUFFER_BYTES 256u
+#define COPY_MAX_DEPTH 12u
 #else
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -70,6 +74,8 @@
 #define PANEL_CURSOR_MEMORY 32u
 #define ROOT_CAPACITY 32
 #define ROOT_PATH_CAPACITY 64
+#define COPY_BUFFER_BYTES (8u * 1024u)
+#define COPY_MAX_DEPTH 64u
 #endif
 
 #define CLOCK_UPDATE_MS 1000
@@ -209,7 +215,6 @@ typedef struct {
     int selected;
 } Dialog;
 
-#if !TINYFM_EMBEDDED_PROFILE
 /* A copy or move in progress. It pauses whenever an overwrite needs an answer,
  * so the state must survive between key presses. */
 typedef struct {
@@ -219,9 +224,10 @@ typedef struct {
     size_t done_count;
     bool overwrite_all;     /* "A": overwrite this one and every later one */
     bool overwrite_current; /* "Y": overwrite the entry at index only */
-    char target_directory[PATH_MAX];
-} Transfer;
+#if !TINYFM_EMBEDDED_PROFILE
+    char target_directory[PATH_MAX]; /* Embedded always uses the other panel. */
 #endif
+} Transfer;
 
 typedef struct {
     Scratch scratch;
@@ -230,9 +236,7 @@ typedef struct {
     Panel panels[2];
     Viewer viewer;
     Dialog dialog;
-#if !TINYFM_EMBEDDED_PROFILE
     Transfer transfer;
-#endif
     int active_panel;
     bool running;
 #if TINYFM_SHELL_SUPPORT
@@ -533,17 +537,26 @@ static char path_separator(void)
 #endif
 }
 
-static bool path_join(char *output, size_t capacity, const char *directory, const char *name)
+/* Adds one name to a path already in the buffer. A tree walk can push and cut
+ * back the same buffer instead of carrying a fresh path down every level. */
+static bool path_push(char *path, size_t capacity, const char *name)
 {
-    size_t directory_length = strlen(directory);
-    bool has_separator = directory_length > 0 &&
-                         (directory[directory_length - 1] == '/' ||
-                          directory[directory_length - 1] == '\\');
+    size_t length = strlen(path);
+    size_t left = capacity - length;
+    bool has_separator = length > 0 &&
+                         (path[length - 1] == '/' || path[length - 1] == '\\');
 
     int written = has_separator
-                ? snprintf(output, capacity, "%s%s", directory, name)
-                : snprintf(output, capacity, "%s%c%s", directory, path_separator(), name);
-    return written >= 0 && (size_t)written < capacity;
+                ? snprintf(path + length, left, "%s", name)
+                : snprintf(path + length, left, "%c%s", path_separator(), name);
+    return written >= 0 && (size_t)written < left;
+}
+
+static bool path_join(char *output, size_t capacity, const char *directory, const char *name)
+{
+    int written = snprintf(output, capacity, "%s", directory);
+    return written >= 0 && (size_t)written < capacity &&
+           path_push(output, capacity, name);
 }
 
 #ifdef _WIN32
@@ -814,8 +827,14 @@ static void panel_clear_entries(Panel *panel)
     panel->truncated = false;
 }
 
+/* Embedded binds no marking keys, so every batch path folds away to the
+ * cursor entry and the callers need no profile test of their own. */
 static size_t panel_marked_count(const Panel *panel)
 {
+#if TINYFM_EMBEDDED_PROFILE
+    (void)panel;
+    return 0;
+#else
     size_t count = 0;
     for (size_t index = 0; index < panel->entry_count; ++index) {
         if (panel->entries[index].kind != ENTRY_PARENT && panel->entries[index].marked) {
@@ -823,6 +842,7 @@ static size_t panel_marked_count(const Panel *panel)
         }
     }
     return count;
+#endif
 }
 
 static bool panel_add_entry(Panel *panel, FileEntry entry)
@@ -1450,6 +1470,7 @@ static FileEntry *panel_selected_entry(Panel *panel)
     return panel->selected < panel->entry_count ? &panel->entries[panel->selected] : NULL;
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
 static void panel_toggle_marked(Panel *panel)
 {
     FileEntry *entry = panel_selected_entry(panel);
@@ -1470,6 +1491,7 @@ static void panel_set_all_marked(Panel *panel, bool marked)
         }
     }
 }
+#endif
 
 static bool panel_join_name(Panel *panel, const char *name, char *output, size_t capacity)
 {
@@ -2161,13 +2183,8 @@ static void draw_key_bar(Screen *screen, int row, int columns, const Viewer *vie
         {"2", in_viewer ? (viewer->wrap ? "UnWrap" : "Wrap") : "User", in_viewer},
         {"3", "View", !in_viewer},
         {"4", "Edit…", false},
-#if TINYFM_EMBEDDED_PROFILE
-        {"5", "Copy", false},
-        {"6", "Move", false},
-#else
         {"5", "Copy", !in_viewer},
         {"6", "Move", !in_viewer},
-#endif
         {"7", "MkFolder", !in_viewer},
         {"8", "Delete", !in_viewer},
         {"9", "Menu", false},
@@ -2288,6 +2305,20 @@ static int drive_items_per_row(int dialog_width)
 {
     int per_row = (dialog_width - 4) / DRIVE_ITEM_WIDTH;
     return per_row < 1 ? 1 : per_row;
+}
+
+/* Only some dialogs take typed text. Embedded copy and move do not: they
+ * always use the other panel, which keeps a whole path out of RAM. */
+static bool dialog_takes_text(DialogKind kind)
+{
+    if (kind == DIALOG_MAKE_FOLDER) {
+        return true;
+    }
+#if TINYFM_EMBEDDED_PROFILE
+    return false;
+#else
+    return kind == DIALOG_COPY || kind == DIALOG_MOVE;
+#endif
 }
 
 static void draw_dialog_frame(Screen *screen,
@@ -2445,11 +2476,12 @@ static void draw_dialog(Screen *screen,
     const char *title;
     const char *prompt;
     const char *hint;
-    const bool has_input = app->dialog.kind == DIALOG_MAKE_FOLDER ||
-                           app->dialog.kind == DIALOG_COPY ||
-                           app->dialog.kind == DIALOG_MOVE;
-    const bool has_detail = app->dialog.kind == DIALOG_DELETE ||
-                            app->dialog.kind == DIALOG_OVERWRITE;
+    const bool has_input = dialog_takes_text(app->dialog.kind);
+    const bool has_detail = !has_input &&
+                            (app->dialog.kind == DIALOG_DELETE ||
+                             app->dialog.kind == DIALOG_OVERWRITE ||
+                             app->dialog.kind == DIALOG_COPY ||
+                             app->dialog.kind == DIALOG_MOVE);
 
     switch (app->dialog.kind) {
         case DIALOG_MAKE_FOLDER:
@@ -2464,12 +2496,12 @@ static void draw_dialog(Screen *screen,
             break;
         case DIALOG_COPY:
             title = "Copy";
-            prompt = "Copy to directory";
+            prompt = has_input ? "Copy to directory" : "Copy to the other panel";
             hint = "Enter - Copy   Esc - Cancel";
             break;
         case DIALOG_MOVE:
             title = "Move";
-            prompt = "Move to directory";
+            prompt = has_input ? "Move to directory" : "Move to the other panel";
             hint = "Enter - Move   Esc - Cancel";
             break;
         case DIALOG_OVERWRITE:
@@ -3368,7 +3400,57 @@ static bool entry_name_is_safe(const char *name)
     return true;
 }
 
-static bool remove_entry(const char *path)
+static bool is_dot_name(const char *name)
+{
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+}
+
+/* A tree deeper than the budget allows is refused rather than risking the
+ * stack. ENOMEM is what ran out, so the caller's message stays true. */
+static bool depth_is_left(unsigned depth)
+{
+    if (depth < COPY_MAX_DEPTH) {
+        return true;
+    }
+    errno = ENOMEM;
+    return false;
+}
+
+static bool remove_tree(char *path, unsigned depth);
+
+/* Empties a directory in place: each child name is pushed onto the same
+ * buffer and cut back again, so a level costs a handle, not another path. */
+static bool remove_directory(char *path, unsigned depth)
+{
+    DIR *directory = opendir(path);
+    if (directory == NULL) {
+        return false;
+    }
+
+    const size_t length = strlen(path);
+    bool success = true;
+    for (;;) {
+        struct dirent *item = readdir(directory);
+        if (item == NULL) {
+            break;
+        }
+        if (is_dot_name(item->d_name)) {
+            continue;
+        }
+
+        path[length] = '\0';
+        if (!path_push(path, PATH_MAX, item->d_name) || !remove_tree(path, depth + 1u)) {
+            success = false;
+            break;
+        }
+    }
+
+    closedir(directory);
+    path[length] = '\0';
+    return success;
+}
+
+static bool remove_tree(char *path, unsigned depth)
 {
     struct stat metadata;
     if (stat(path, &metadata) != 0) {
@@ -3376,28 +3458,9 @@ static bool remove_entry(const char *path)
     }
 
     if (S_ISDIR(metadata.st_mode)) {
-#if !TINYFM_EMBEDDED_PROFILE
-        DIR *directory = opendir(path);
-        if (directory == NULL) {
+        if (!depth_is_left(depth) || !remove_directory(path, depth)) {
             return false;
         }
-        for (;;) {
-            struct dirent *item = readdir(directory);
-            if (item == NULL) {
-                break;
-            }
-            if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
-                continue;
-            }
-            char child_path[PATH_MAX];
-            if (!path_join(child_path, sizeof(child_path), path, item->d_name) ||
-                !remove_entry(child_path)) {
-                closedir(directory);
-                return false;
-            }
-        }
-        closedir(directory);
-#endif
 #ifdef _WIN32
         return _rmdir(path) == 0;
 #else
@@ -3408,7 +3471,12 @@ static bool remove_entry(const char *path)
     return remove(path) == 0;
 }
 
-#if !TINYFM_EMBEDDED_PROFILE
+/* path must be a PATH_MAX buffer; the walk writes child names into it. */
+static bool remove_entry(char *path)
+{
+    return remove_tree(path, 0);
+}
+
 /* True when child is parent itself or sits below it. Both must be canonical.
  * Copying a path into itself would truncate the file or recurse for ever. */
 static bool path_is_within(const char *parent, const char *child)
@@ -3447,58 +3515,17 @@ static bool path_exists(const char *path)
     return stat(path, &metadata) == 0;
 }
 
-static bool copy_entry(const char *source, const char *destination)
+/* The only step that needs a data buffer. It must stay out of line: inlined
+ * into the tree walk, its buffer would sit in every level's stack frame. */
+__attribute__((noinline))
+static bool copy_file(const char *source, const char *destination, int mode)
 {
-    struct stat metadata;
-    if (stat(source, &metadata) != 0) {
-        return false;
-    }
-
-    if (S_ISDIR(metadata.st_mode)) {
-#ifdef _WIN32
-        if (_mkdir(destination) != 0 && errno != EEXIST) {
-#else
-        if (mkdir(destination, metadata.st_mode & 0777) != 0 && errno != EEXIST) {
-#endif
-            return false;
-        }
-        DIR *directory = opendir(source);
-        if (directory == NULL) {
-            return false;
-        }
-        bool success = true;
-        for (;;) {
-            struct dirent *item = readdir(directory);
-            if (item == NULL) {
-                break;
-            }
-            if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
-                continue;
-            }
-            char child_source[PATH_MAX];
-            char child_destination[PATH_MAX];
-            if (!path_join(child_source, sizeof(child_source), source, item->d_name) ||
-                !path_join(child_destination,
-                           sizeof(child_destination),
-                           destination,
-                           item->d_name) ||
-                !copy_entry(child_source, child_destination)) {
-                success = false;
-                break;
-            }
-        }
-        closedir(directory);
-        return success;
-    }
-
 #ifdef _WIN32
     int source_fd = open(source, O_RDONLY | O_BINARY);
-    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY,
-                              (int)(metadata.st_mode & 0777));
+    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, mode);
 #else
     int source_fd = open(source, O_RDONLY);
-    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC,
-                              metadata.st_mode & 0777);
+    int destination_fd = open(destination, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)mode);
 #endif
     if (source_fd < 0 || destination_fd < 0) {
         if (source_fd >= 0) {
@@ -3510,7 +3537,7 @@ static bool copy_entry(const char *source, const char *destination)
         return false;
     }
 
-    char buffer[8192];
+    char buffer[COPY_BUFFER_BYTES];
     bool success = true;
     for (;;) {
         ssize_t read_count = read(source_fd, buffer, sizeof(buffer));
@@ -3536,12 +3563,84 @@ static bool copy_entry(const char *source, const char *destination)
         }
     }
 
+    /* A failed close can still mean lost bytes, so it counts as a failure. */
+    if (close(destination_fd) != 0) {
+        success = false;
+    }
     close(source_fd);
-    close(destination_fd);
     return success;
 }
 
-static bool move_entry(const char *source, const char *destination)
+static bool copy_tree(char *source, char *destination, unsigned depth);
+
+/* Copies the children one at a time, pushing each name onto both buffers and
+ * cutting them back, so a level costs two handles rather than two paths. */
+static bool copy_directory(char *source, char *destination, unsigned depth)
+{
+    DIR *directory = opendir(source);
+    if (directory == NULL) {
+        return false;
+    }
+
+    const size_t source_length = strlen(source);
+    const size_t destination_length = strlen(destination);
+    bool success = true;
+    for (;;) {
+        struct dirent *item = readdir(directory);
+        if (item == NULL) {
+            break;
+        }
+        if (is_dot_name(item->d_name)) {
+            continue;
+        }
+
+        source[source_length] = '\0';
+        destination[destination_length] = '\0';
+        if (!path_push(source, PATH_MAX, item->d_name) ||
+            !path_push(destination, PATH_MAX, item->d_name) ||
+            !copy_tree(source, destination, depth + 1u)) {
+            success = false;
+            break;
+        }
+    }
+
+    closedir(directory);
+    source[source_length] = '\0';
+    destination[destination_length] = '\0';
+    return success;
+}
+
+static bool copy_tree(char *source, char *destination, unsigned depth)
+{
+    struct stat metadata;
+    if (stat(source, &metadata) != 0) {
+        return false;
+    }
+
+    if (!S_ISDIR(metadata.st_mode)) {
+        return copy_file(source, destination, (int)(metadata.st_mode & 0777));
+    }
+    if (!depth_is_left(depth)) {
+        return false;
+    }
+
+#ifdef _WIN32
+    if (_mkdir(destination) != 0 && errno != EEXIST) {
+#else
+    if (mkdir(destination, metadata.st_mode & 0777) != 0 && errno != EEXIST) {
+#endif
+        return false;
+    }
+    return copy_directory(source, destination, depth);
+}
+
+/* Both must be PATH_MAX buffers; the walk writes child names into them. */
+static bool copy_entry(char *source, char *destination)
+{
+    return copy_tree(source, destination, 0);
+}
+
+static bool move_entry(char *source, char *destination)
 {
 #ifdef _WIN32
     if (MoveFileExA(source, destination, MOVEFILE_REPLACE_EXISTING)) {
@@ -3552,12 +3651,9 @@ static bool move_entry(const char *source, const char *destination)
         return true;
     }
 #endif
-    if (!copy_entry(source, destination)) {
-        return false;
-    }
-    return remove_entry(source);
+    /* Another device: fall back to a copy, then drop the source. */
+    return copy_entry(source, destination) && remove_entry(source);
 }
-#endif
 
 static void refresh_panels_at_path(App *app, const char *path)
 {
@@ -3825,24 +3921,38 @@ static void dialog_confirm_delete(App *app)
     }
 }
 
-#if !TINYFM_EMBEDDED_PROFILE
+/* Embedded has no path input, so the target is always the other panel. */
+static const char *transfer_target(const App *app)
+{
+#if TINYFM_EMBEDDED_PROFILE
+    return app->panels[1 - app->active_panel].path;
+#else
+    return app->transfer.target_directory;
+#endif
+}
+
 static void dialog_open_copy_move(App *app, DialogKind kind)
 {
     Panel *panel = &app->panels[app->active_panel];
-#if TINYFM_ZIP_SUPPORT
-    if (panel_in_zip(panel)) {
+    const Panel *target = &app->panels[1 - app->active_panel];
+    if (panel_in_zip(panel) || panel_in_zip(target)) {
         panel_set_status(panel, "Read-only inside zip");
         return;
     }
-#endif
-    if (panel_marked_count(panel) == 0 && panel_selected_entry(panel) == NULL) {
+
+    FileEntry *entry = panel_selected_entry(panel);
+    if (panel_marked_count(panel) == 0 && (entry == NULL || entry->kind == ENTRY_PARENT)) {
         panel_set_status(panel, "Nothing to %s", kind == DIALOG_MOVE ? "move" : "copy");
         return;
     }
 
     dialog_open(app, kind);
-    const Panel *target = &app->panels[1 - app->active_panel];
-    snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", target->path);
+    if (dialog_takes_text(kind)) {
+        snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", target->path);
+    } else {
+        /* Nothing to edit, so show what is about to be transferred. */
+        snprintf(app->dialog.text, sizeof(app->dialog.text), "%s", entry->name);
+    }
 }
 
 /* Marked entries win over the cursor, the same rule delete uses. */
@@ -3863,8 +3973,7 @@ static void transfer_finish(App *app, const char *status)
     char source_directory[PATH_MAX];
     char target_directory[PATH_MAX];
     snprintf(source_directory, sizeof(source_directory), "%s", panel->path);
-    snprintf(target_directory, sizeof(target_directory), "%s",
-             app->transfer.target_directory);
+    snprintf(target_directory, sizeof(target_directory), "%s", transfer_target(app));
 
     dialog_close(app);
     refresh_panels_at_path(app, source_directory);
@@ -3892,7 +4001,7 @@ static void transfer_run(App *app)
         if (!path_join(source_path, sizeof(source_path), panel->path, entry->name) ||
             !path_join(destination_path,
                        sizeof(destination_path),
-                       transfer->target_directory,
+                       transfer_target(app),
                        entry->name)) {
             snprintf(status, sizeof(status), "Path is too long");
             break;
@@ -3924,46 +4033,61 @@ static void transfer_run(App *app)
     }
 
     if (status[0] == '\0') {
-        snprintf(status, sizeof(status), "%s %zu items to %s",
+        snprintf(status, sizeof(status), "%s %zu item%s to %s",
                  transfer->move ? "Moved" : "Copied",
                  transfer->done_count,
-                 transfer->target_directory);
+                 transfer->done_count == 1u ? "" : "s",
+                 transfer_target(app));
     }
     transfer_finish(app, status);
+}
+
+/* Desktop reads the typed target and has to check it; embedded uses the other
+ * panel, which is already an open directory. */
+static bool transfer_take_target(App *app, Panel *panel)
+{
+#if TINYFM_EMBEDDED_PROFILE
+    (void)panel;
+    dialog_close(app);
+    return true;
+#else
+    char requested[PATH_MAX];
+    snprintf(requested, sizeof(requested), "%s", app->dialog.text);
+    dialog_close(app);
+
+    struct stat metadata;
+    char *target = app->transfer.target_directory;
+    if (requested[0] == '\0' ||
+        !canonicalize_path(requested, target, sizeof(app->transfer.target_directory)) ||
+        stat(target, &metadata) != 0 || !S_ISDIR(metadata.st_mode)) {
+        panel_set_status(panel, "Target is not a directory");
+        return false;
+    }
+    return true;
+#endif
 }
 
 static void dialog_confirm_copy_move(App *app, bool move)
 {
     Panel *panel = &app->panels[app->active_panel];
-
-    char requested[PATH_MAX];
-    char target_directory[PATH_MAX];
-    snprintf(requested, sizeof(requested), "%s", app->dialog.text);
-    dialog_close(app);
-
-    struct stat target_metadata;
-    if (requested[0] == '\0' ||
-        !canonicalize_path(requested, target_directory, sizeof(target_directory)) ||
-        stat(target_directory, &target_metadata) != 0 ||
-        !S_ISDIR(target_metadata.st_mode)) {
-        panel_set_status(panel, "Target is not a directory");
-        return;
-    }
-
     Transfer *transfer = &app->transfer;
-    memset(transfer, 0, sizeof(*transfer));
-    transfer->move = move;
-    transfer->marked_count = panel_marked_count(panel);
-    if (transfer->marked_count == 0) {
+
+    size_t marked_count = panel_marked_count(panel);
+    if (marked_count == 0) {
         FileEntry *entry = panel_selected_entry(panel);
         if (entry == NULL || entry->kind == ENTRY_PARENT) {
+            dialog_close(app);
             panel_set_status(panel, "Nothing to %s", move ? "move" : "copy");
             return;
         }
     }
 
-    snprintf(transfer->target_directory, sizeof(transfer->target_directory), "%s",
-             target_directory);
+    memset(transfer, 0, sizeof(*transfer));
+    if (!transfer_take_target(app, panel)) {
+        return;
+    }
+    transfer->move = move;
+    transfer->marked_count = marked_count;
     transfer_run(app);
 }
 
@@ -3999,7 +4123,6 @@ static void dialog_confirm_overwrite(App *app, Input input)
     dialog_close(app);
     transfer_run(app);
 }
-#endif
 
 static void handle_change_drive_key(App *app, Input input)
 {
@@ -4120,7 +4243,6 @@ static void handle_dialog_key(App *app, Input input)
         handle_fast_find_key(app, input);
         return;
     }
-#if !TINYFM_EMBEDDED_PROFILE
     if (app->dialog.kind == DIALOG_OVERWRITE) {
         if (input.key == KEY_ESCAPE || input.key == KEY_F10) {
             transfer_cancel(app); /* Already-copied entries still need a refresh. */
@@ -4129,7 +4251,6 @@ static void handle_dialog_key(App *app, Input input)
         dialog_confirm_overwrite(app, input);
         return;
     }
-#endif
 
     switch (input.key) {
         case KEY_ESCAPE:
@@ -4144,14 +4265,12 @@ static void handle_dialog_key(App *app, Input input)
                 case DIALOG_DELETE:
                     dialog_confirm_delete(app);
                     break;
-#if !TINYFM_EMBEDDED_PROFILE
                 case DIALOG_COPY:
                     dialog_confirm_copy_move(app, false);
                     break;
                 case DIALOG_MOVE:
                     dialog_confirm_copy_move(app, true);
                     break;
-#endif
                 case DIALOG_QUIT:
                     dialog_close(app);
                     app->running = false;
@@ -4162,17 +4281,13 @@ static void handle_dialog_key(App *app, Input input)
             break;
 
         case KEY_BACKSPACE:
-            if (app->dialog.kind == DIALOG_MAKE_FOLDER ||
-                app->dialog.kind == DIALOG_COPY ||
-                app->dialog.kind == DIALOG_MOVE) {
+            if (dialog_takes_text(app->dialog.kind)) {
                 text_erase_last(app->dialog.text);
             }
             break;
 
         case KEY_CHAR:
-            if (app->dialog.kind == DIALOG_MAKE_FOLDER ||
-                app->dialog.kind == DIALOG_COPY ||
-                app->dialog.kind == DIALOG_MOVE) {
+            if (dialog_takes_text(app->dialog.kind)) {
                 text_append_char(app->dialog.text, DIALOG_TEXT_CAPACITY, input.character);
             }
             break;
@@ -4276,6 +4391,7 @@ static void handle_panel_key(App *app, Input input)
             view_selected_file(app, active);
             break;
 
+#if !TINYFM_EMBEDDED_PROFILE
         case KEY_MARK:
             panel_toggle_marked(active);
             break;
@@ -4287,8 +4403,8 @@ static void handle_panel_key(App *app, Input input)
         case KEY_UNMARK_ALL:
             panel_set_all_marked(active, false);
             break;
+#endif
 
-#if !TINYFM_EMBEDDED_PROFILE
         case KEY_F5:
             dialog_open_copy_move(app, DIALOG_COPY);
             break;
@@ -4296,7 +4412,6 @@ static void handle_panel_key(App *app, Input input)
         case KEY_F6:
             dialog_open_copy_move(app, DIALOG_MOVE);
             break;
-#endif
 
         case KEY_CTRL_F3:
         case KEY_CTRL_F4:
@@ -4343,8 +4458,9 @@ static void handle_panel_key(App *app, Input input)
 
         case KEY_F2:
 #if TINYFM_EMBEDDED_PROFILE
-        case KEY_F5:
-        case KEY_F6:
+        case KEY_MARK: /* No marking in embedded: one entry at a time. */
+        case KEY_MARK_ALL:
+        case KEY_UNMARK_ALL:
         case KEY_CTRL_F8:
         case KEY_CTRL_F9:
 #endif

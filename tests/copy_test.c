@@ -1,6 +1,7 @@
-/* Desktop-only checks for the copy, move, and delete file operations.
+/* Checks for the copy, move, and delete file operations, in both profiles.
  * Compiles the file manager internals by including main.c, so it can reach
  * the static helpers and drive the panel/dialog flow above them directly.
+ * Marking is desktop-only, so the cases that need a set of files are too.
  * TINYFM_NO_MAIN is supplied by the build so main.c does not export main(). */
 
 #include "../src/main.c"
@@ -112,6 +113,11 @@ static void test_copy_move_remove(const char *base)
     check(remove_entry(moved_file), "remove_entry");
     check(!path_is_file(moved_file), "removed file is gone");
 
+    /* A move across devices falls back to copy then remove, so remove_entry
+     * has to clear a tree that still holds files. */
+    check(remove_entry(target_directory), "remove_entry on a directory with files");
+    check(!path_is_file(nested_target), "the whole tree is gone");
+
     (void)remove_entry(source_directory);
     (void)remove_entry(target_directory);
 }
@@ -152,11 +158,22 @@ static void fixture_close(Fixture *fixture)
     (void)remove_entry(fixture->target_directory);
 }
 
+/* Desktop types the target into the dialog; embedded always uses the other
+ * panel, so that panel has to be the one pointed at the target. */
+static void fixture_start_transfer(Fixture *fixture, const char *target, bool move)
+{
+    dialog_open(&fixture->app, move ? DIALOG_MOVE : DIALOG_COPY);
+#if TINYFM_EMBEDDED_PROFILE
+    panel_load(&fixture->app.panels[1], target);
+#else
+    snprintf(fixture->app.dialog.text, sizeof(fixture->app.dialog.text), "%s", target);
+#endif
+    dialog_confirm_copy_move(&fixture->app, move);
+}
+
 static void fixture_start_copy(Fixture *fixture, const char *target)
 {
-    dialog_open(&fixture->app, DIALOG_COPY);
-    snprintf(fixture->app.dialog.text, sizeof(fixture->app.dialog.text), "%s", target);
-    dialog_confirm_copy_move(&fixture->app, false);
+    fixture_start_transfer(fixture, target, false);
 }
 
 static void answer_overwrite(Fixture *fixture, char character)
@@ -180,7 +197,7 @@ static void test_overwrite_yes(const char *base)
     write_text_file(target_file, "OLD");
     fixture_load(&fixture);
 
-    panel_set_all_marked(&fixture.app.panels[0], true);
+    panel_select_name(&fixture.app.panels[0], "a.txt");
     fixture_start_copy(&fixture, fixture.target_directory);
 
     check(fixture.app.dialog.kind == DIALOG_OVERWRITE, "a clash opens the overwrite dialog");
@@ -191,6 +208,108 @@ static void test_overwrite_yes(const char *base)
     fixture_close(&fixture);
 }
 
+/* Builds src/tree/level/leaf.txt plus src/tree/top.txt. */
+static void make_tree(const Fixture *fixture, char *tree)
+{
+    char level[PATH_MAX];
+    char file[PATH_MAX];
+
+    join(tree, fixture->source_directory, "tree");
+    make_dir(tree);
+    join(file, tree, "top.txt");
+    write_text_file(file, "top");
+    join(level, tree, "level");
+    make_dir(level);
+    join(file, level, "leaf.txt");
+    write_text_file(file, "leaf");
+}
+
+/* A folder is transferred by walking it, one file at a time. */
+static void test_directory_copy(const char *base)
+{
+    Fixture fixture;
+    char tree[PATH_MAX];
+    char copied[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    make_tree(&fixture, tree);
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "tree");
+    fixture_start_copy(&fixture, fixture.target_directory);
+
+    snprintf(copied, sizeof(copied), "%s/tree/top.txt", fixture.target_directory);
+    check(file_has_text(copied, "top"), "a folder copy takes the files in it");
+    snprintf(copied, sizeof(copied), "%s/tree/level/leaf.txt", fixture.target_directory);
+    check(file_has_text(copied, "leaf"), "a folder copy reaches nested files");
+    join(copied, tree, "top.txt");
+    check(path_is_file(copied), "a folder copy keeps the source");
+
+    fixture_close(&fixture);
+}
+
+static void test_directory_move(const char *base)
+{
+    Fixture fixture;
+    char tree[PATH_MAX];
+    char moved[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    make_tree(&fixture, tree);
+    fixture_load(&fixture);
+
+    panel_select_name(&fixture.app.panels[0], "tree");
+    fixture_start_transfer(&fixture, fixture.target_directory, true);
+
+    snprintf(moved, sizeof(moved), "%s/tree/level/leaf.txt", fixture.target_directory);
+    check(file_has_text(moved, "leaf"), "a folder move reaches nested files");
+    check(!path_is_file(tree), "a folder move drops the source");
+
+    fixture_close(&fixture);
+}
+
+/* A tree deeper than the stack budget allows must be refused, not walked.
+ * Embedded only: the desktop cap sits far past what a host path allows, so
+ * the tree cannot be built there to begin with. */
+#if TINYFM_EMBEDDED_PROFILE
+static void test_directory_depth_cap(const char *base)
+{
+    char deep[PATH_MAX];
+    char inside[PATH_MAX];
+    char copy[PATH_MAX];
+    char level[8];
+
+    join(deep, base, "deep");
+    join(copy, base, "deep-copy");
+    (void)remove_entry(deep);
+    (void)remove_entry(copy);
+    make_dir(deep);
+    snprintf(inside, sizeof(inside), "%s", deep);
+
+    for (unsigned index = 0; index < COPY_MAX_DEPTH + 2u; ++index) {
+        snprintf(level, sizeof(level), "d%u", index);
+        if (!path_push(deep, PATH_MAX, level)) {
+            break;
+        }
+        make_dir(deep);
+        if (index + 1u == COPY_MAX_DEPTH / 2u) {
+            snprintf(inside, sizeof(inside), "%s", deep);
+        }
+    }
+
+    join(deep, base, "deep");
+    check(!copy_entry(deep, copy), "a tree past the depth cap is refused");
+
+    /* The cap must not get in the way of an ordinary tree. */
+    (void)remove_entry(copy);
+    check(copy_entry(inside, copy), "a tree inside the cap still copies");
+
+    (void)remove_entry(deep);
+    (void)remove_entry(copy);
+}
+#endif
+
+#if !TINYFM_EMBEDDED_PROFILE
 static void test_overwrite_no_asks_again(const char *base)
 {
     Fixture fixture;
@@ -252,6 +371,7 @@ static void test_overwrite_all(const char *base)
 
     fixture_close(&fixture);
 }
+#endif
 
 static void test_copy_into_itself_is_refused(const char *base)
 {
@@ -263,7 +383,7 @@ static void test_copy_into_itself_is_refused(const char *base)
     write_text_file(source_file, "KEEP");
     fixture_load(&fixture);
 
-    panel_set_all_marked(&fixture.app.panels[0], true);
+    panel_select_name(&fixture.app.panels[0], "a.txt");
     fixture_start_copy(&fixture, fixture.source_directory);
 
     check(fixture.app.dialog.kind == DIALOG_NONE, "copying onto itself opens no dialog");
@@ -272,6 +392,7 @@ static void test_copy_into_itself_is_refused(const char *base)
     fixture_close(&fixture);
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
 static void test_unmarked_copies_only_the_cursor(const char *base)
 {
     Fixture fixture;
@@ -297,6 +418,7 @@ static void test_unmarked_copies_only_the_cursor(const char *base)
 
     fixture_close(&fixture);
 }
+#endif
 
 static void test_target_panel_and_status(const char *base)
 {
@@ -309,7 +431,7 @@ static void test_target_panel_and_status(const char *base)
     fixture_load(&fixture);
 
     size_t before = fixture.app.panels[1].entry_count;
-    panel_set_all_marked(&fixture.app.panels[0], true);
+    panel_select_name(&fixture.app.panels[0], "a.txt");
     fixture_start_copy(&fixture, fixture.target_directory);
 
     check(fixture.app.panels[1].entry_count == before + 1u, "the target panel is refreshed");
@@ -318,9 +440,11 @@ static void test_target_panel_and_status(const char *base)
     fixture_close(&fixture);
 }
 
-/* A listing far larger than a screen. This size does not by itself prove the
- * transfer is a loop — a per-entry stack frame needs about 20,000 entries to
- * overflow — but it keeps the walk honest at a cost CTest can pay. */
+/* A listing far larger than a screen; embedded caps a panel at 64 entries.
+ * This size does not by itself prove the transfer is a loop — a per-entry
+ * stack frame needs about 20,000 entries to overflow — but it keeps the walk
+ * honest at a cost CTest can pay. */
+#if !TINYFM_EMBEDDED_PROFILE
 static void test_large_listing(const char *base)
 {
     Fixture fixture;
@@ -371,6 +495,7 @@ static void test_marked_delete(const char *base)
 
     fixture_close(&fixture);
 }
+#endif
 
 int main(int argument_count, char **arguments)
 {
@@ -385,13 +510,19 @@ int main(int argument_count, char **arguments)
 
     test_copy_move_remove(base);
     test_overwrite_yes(base);
+    test_directory_copy(base);
+    test_directory_move(base);
+    test_copy_into_itself_is_refused(base);
+    test_target_panel_and_status(base);
+#if TINYFM_EMBEDDED_PROFILE
+    test_directory_depth_cap(base);
+#else
     test_overwrite_no_asks_again(base);
     test_overwrite_all(base);
-    test_copy_into_itself_is_refused(base);
     test_unmarked_copies_only_the_cursor(base);
-    test_target_panel_and_status(base);
     test_large_listing(base);
     test_marked_delete(base);
+#endif
 
     (void)remove_entry(base);
 

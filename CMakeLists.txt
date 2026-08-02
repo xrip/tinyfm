@@ -148,29 +148,27 @@ if(TINYFM_BUILD_TESTS)
     endif()
     add_test(NAME releases_app_memory COMMAND lifecycle_test)
 
-    if(NOT TINYFM_EMBEDDED_PROFILE)
-        # copy_test.c includes main.c itself, so only link the support sources.
-        set(_copy_test_sources
-            tests/copy_test.c
-            src/terminal.c
-            src/scratch.c
-        )
-        if(TINYFM_ZIP_SUPPORT)
-            list(APPEND _copy_test_sources src/zip.c)
-        endif()
-        if(TINYFM_DOS_FRAMEBUFFER)
-            list(APPEND _copy_test_sources src/dosfb.c)
-        endif()
-        add_executable(copy_test ${_copy_test_sources})
-        target_include_directories(copy_test PRIVATE src)
-        target_compile_definitions(copy_test PRIVATE TINYFM_NO_MAIN=1)
-        tinyfm_apply_core_settings(copy_test)
-        if(WIN32 AND TINYFM_SHELL_SUPPORT)
-            target_link_libraries(copy_test PRIVATE shell32)
-        endif()
-        add_test(NAME copy_move_delete
-                 COMMAND copy_test "${CMAKE_CURRENT_BINARY_DIR}")
+    # copy_test.c includes main.c itself, so only link the support sources.
+    set(_copy_test_sources
+        tests/copy_test.c
+        src/terminal.c
+        src/scratch.c
+    )
+    if(TINYFM_ZIP_SUPPORT)
+        list(APPEND _copy_test_sources src/zip.c)
     endif()
+    if(TINYFM_DOS_FRAMEBUFFER)
+        list(APPEND _copy_test_sources src/dosfb.c)
+    endif()
+    add_executable(copy_test ${_copy_test_sources})
+    target_include_directories(copy_test PRIVATE src)
+    target_compile_definitions(copy_test PRIVATE TINYFM_NO_MAIN=1)
+    tinyfm_apply_core_settings(copy_test)
+    if(WIN32 AND TINYFM_SHELL_SUPPORT)
+        target_link_libraries(copy_test PRIVATE shell32)
+    endif()
+    add_test(NAME copy_move_delete
+             COMMAND copy_test "${CMAKE_CURRENT_BINARY_DIR}")
 
     if(TINYFM_ZIP_SUPPORT)
         file(ARCHIVE_CREATE

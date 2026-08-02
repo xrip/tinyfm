@@ -15,9 +15,10 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 - Navigation and FAR Default Highlighting by type
 - ZIP folders and host shell support (off by default in embedded, on in desktop)
 - F3 viewer (wrap with F2; files up to 3 KiB embedded or 8 MiB desktop)
-- F5 copy / F6 move between panels (desktop), F7 make folder, F8 delete
-- Mark entries with `Insert`; mark all with grey `+`, clear with grey `-`
-- Copy, move, and delete act on all marked files when any are marked
+- F5 copy / F6 move between panels, F7 make folder, F8 delete
+- Folders are copied and moved whole, one file at a time
+- Mark entries with `Insert`; mark all with grey `+`, clear with grey `-` (desktop)
+- Copy, move, and delete act on all marked files when any are marked (desktop)
 - Overwrite dialog (`Y` yes, `N` no, `A` all) when a destination already exists
 - Fast Find (`Alt`+char), panel sort (`Ctrl+F3`…`F7`)
 - Alt+F1 / Alt+F2 change drive (Windows), hidden-file toggle (`H` embedded, `Alt+H` desktop), Ctrl+R refresh, Ctrl+O user screen
@@ -28,7 +29,8 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 - App state and scratch share the one dynamic block. A compile-time check keeps at least 9,600 scratch bytes free.
 - `tinyfm_run()` gets allocator callbacks and the external framebuffer. Shutdown uses one cleanup path and returns the full app block.
 - Each embedded panel has at most 64 entries and a 2 KiB name store. Embedded paths have a 192-byte limit. Longer listings show `Listing truncated`.
-- Folder-size scans and recursive delete are not present because their stack use is not bounded.
+- Folder copy, move, and delete walk the tree one file at a time, reusing one path buffer per side. A level costs about 240 stack bytes and the walk stops at 12 levels, so its stack use stays bounded. The 256-byte copy buffer sits in a leaf that is kept out of line, so it is paid once whatever the depth.
+- Folder-size scans are not present because their stack use is not bounded.
 
 The 64-byte allocator reserve is a platform contract. Set `TINYFM_ALLOCATOR_OVERHEAD_BYTES` to the real target allocator cost. Stack reports are made with `-fstack-usage`; check them with the target compiler.
 
@@ -144,9 +146,9 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | Esc | Close a dialog |
 | F3 | View file |
 | F2 | Viewer: wrap on/off |
-| F5 / F6 | Desktop: copy / move to the other panel's directory |
-| Insert | Mark / unmark the entry, then step down |
-| grey `+` / grey `-` | Mark / unmark all entries |
+| F5 / F6 | Copy / move to the other panel (desktop can edit the target) |
+| Insert | Desktop: mark / unmark the entry, then step down |
+| grey `+` / grey `-` | Desktop: mark / unmark all entries |
 | F7 / F8 | Make folder / delete |
 | F10 / Q / Ctrl+C | Quit |
 | Ctrl+F3…F7 | Sort (name, ext, time, size, unsorted) |
