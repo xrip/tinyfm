@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`src/` holds the GNU C23 program. `tinyfm.h` gives the embedded host API; `main.c` has the file manager and UI flow; `terminal.c` and `terminal.h` give Windows and Linux terminal support; `zip.c` and `zip.h` read ZIP files; `scratch.c` and `scratch.h` manage the small work area; and `dosfb.c` and `dosfb.h` draw the DOS-style frame buffer. `tests/` holds small host checks. `cmake/` holds the Zig toolchain files. Root files such as `CMakeLists.txt` and `CMakePresets.json` define builds. Treat build directories as generated output.
+`src/` holds the GNU C23 program. `tinyfm.h` gives the embedded host API; `config.h` holds profile size limits; `main.c` has the file manager and UI flow; `terminal.c` and `terminal.h` give Windows and Linux terminal support; `textui.c` draws shared screen helpers and styles; `fileio.c` has path and file helpers; `viewer.c` is the streaming viewer and line editor; `zip.c` and `zip.h` read ZIP files; `scratch.c` and `scratch.h` manage the small work area; and `dosfb.c` and `dosfb.h` draw the DOS-style frame buffer. `tests/` holds small host checks. `cmake/` holds the Zig toolchain files. Root files such as `CMakeLists.txt` and `CMakePresets.json` define builds. Treat build directories as generated output.
 
 ## Build, Test, and Development Commands
 

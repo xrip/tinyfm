@@ -642,6 +642,8 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
             case 'C': input.key = KEY_QUIT; return input;
             case 'O': input.key = KEY_TOGGLE_USER_SCREEN; return input;
             case 'R': input.key = KEY_REFRESH; return input;
+            case VK_HOME: input.key = KEY_CTRL_HOME; return input;
+            case VK_END: input.key = KEY_CTRL_END; return input;
             default: break;
         }
     }
@@ -664,8 +666,10 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
         case VK_ESCAPE: input.key = KEY_ESCAPE; return input;
         case VK_BACK: input.key = KEY_BACKSPACE; return input;
         case VK_INSERT: input.key = KEY_MARK; return input;
+        case VK_DELETE: input.key = KEY_DELETE; return input;
         case VK_F2: input.key = KEY_F2; return input;
         case VK_F3: input.key = KEY_F3; return input;
+        case VK_F4: input.key = KEY_F4; return input;
         case VK_F5: input.key = KEY_F5; return input;
         case VK_F6: input.key = KEY_F6; return input;
         case VK_F7: input.key = KEY_F7; return input;
@@ -1185,6 +1189,10 @@ static void read_escape_sequence(Input *input)
             input->key = KEY_F2;
         } else if (third == 'R') {
             input->key = KEY_F3;
+        } else if (third == 'S') {
+            input->key = KEY_F4;
+        } else if (third == 'S') {
+            input->key = KEY_F4;
         } else if (third == 'M') {
             input->key = KEY_ENTER;
         } else if (third == 'k') {
@@ -1258,12 +1266,14 @@ static void read_escape_sequence(Input *input)
                 case 4:
                 case 8: input->key = KEY_END; return;
                 case 2: input->key = KEY_MARK; return;
+                case 3: input->key = KEY_DELETE; return;
                 case 5: input->key = KEY_PAGE_UP; return;
                 case 6: input->key = KEY_PAGE_DOWN; return;
                 case 15: input->key = KEY_F5; return;
                 case 17: input->key = KEY_F6; return;
                 case 12: input->key = KEY_F2; return;
                 case 13: input->key = KEY_F3; return;
+                case 14: input->key = KEY_F4; return;
                 case 18: input->key = KEY_F7; return;
                 case 19: input->key = KEY_F8; return;
                 case 21: input->key = KEY_F10; return;
@@ -1289,6 +1299,14 @@ static void read_escape_sequence(Input *input)
                 }
                 if (value == 'S') {
                     input->key = KEY_CTRL_F4;
+                    return;
+                }
+                if (value == 'H' || value == 'h') {
+                    input->key = KEY_CTRL_HOME;
+                    return;
+                }
+                if (value == 'F' || value == 'f') {
+                    input->key = KEY_CTRL_END;
                     return;
                 }
             }

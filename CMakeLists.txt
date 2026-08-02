@@ -36,6 +36,9 @@ set(TINYFM_SOURCES
     src/main.c
     src/terminal.c
     src/scratch.c
+    src/textui.c
+    src/fileio.c
+    src/viewer.c
 )
 if(TINYFM_ZIP_SUPPORT)
     list(APPEND TINYFM_SOURCES src/zip.c)
@@ -153,6 +156,9 @@ if(TINYFM_BUILD_TESTS)
         tests/copy_test.c
         src/terminal.c
         src/scratch.c
+        src/textui.c
+        src/fileio.c
+        src/viewer.c
     )
     if(TINYFM_ZIP_SUPPORT)
         list(APPEND _copy_test_sources src/zip.c)

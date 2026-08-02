@@ -39,58 +39,10 @@
 #include <unistd.h>
 #endif
 
-#ifndef TINYFM_EMBEDDED_PROFILE
-#define TINYFM_EMBEDDED_PROFILE 1
-#endif
-
-#if TINYFM_EMBEDDED_PROFILE
-/* Long paths cost RAM in every panel and operation. */
-#if !defined(PATH_MAX) || PATH_MAX > 192
-#ifdef PATH_MAX
-#undef PATH_MAX
-#endif
-#define PATH_MAX 192
-#endif
-#define STATUS_CAPACITY 128u
-#define COMMAND_CAPACITY 256u
-#define DIALOG_TEXT_CAPACITY 128u
-#define VIEWER_MAX_BYTES 3072u
-#define PANEL_MAX_ENTRIES 64u
-#define PANEL_NAME_BYTES 2048u
-#define ROOT_CAPACITY 8
-#define ROOT_PATH_CAPACITY 16
-/* One copy buffer at a time, sized for a 6 KiB stack. A level of the tree
- * walk costs about 240 bytes there, so 12 levels stay well inside it. */
-#define COPY_BUFFER_BYTES 256u
-#define COPY_MAX_DEPTH 12u
-#else
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-#define STATUS_CAPACITY 256u
-#define COMMAND_CAPACITY 1024u
-#define DIALOG_TEXT_CAPACITY 256u
-#define VIEWER_MAX_BYTES (8u * 1024u * 1024u)
-#define PANEL_CURSOR_MEMORY 32u
-#define ROOT_CAPACITY 32
-#define ROOT_PATH_CAPACITY 64
-#define COPY_BUFFER_BYTES (8u * 1024u)
-#define COPY_MAX_DEPTH 64u
-#endif
-
-#define CLOCK_UPDATE_MS 1000
-#define MIN_COLUMNS 60
-#define MIN_ROWS 14
-#define DIALOG_PREFERRED_WIDTH 50
-#define DIALOG_MIN_WIDTH 20
-#define DIALOG_HEIGHT_WITH_BODY 7
-#define DIALOG_HEIGHT_SIMPLE 5
-#define FAST_FIND_WIDTH 22
-#define FAST_FIND_HEIGHT 3
-#define FAST_FIND_FIELD_WIDTH 18
-#define DRIVE_ITEM_WIDTH 4
-#define MIN_SCRATCH_BYTES 9600u
-#define ALIGN_SIZE(size, alignment) (((size) + (alignment) - 1u) & ~((alignment) - 1u))
+#include "config.h"
+#include "fileio.h"
+#include "textui.h"
+#include "viewer.h"
 
 typedef enum {
     ENTRY_PARENT,
@@ -168,32 +120,6 @@ typedef struct {
 #endif
 } Panel;
 
-typedef struct {
-    Color foreground;
-    Color background;
-} Style;
-
-typedef struct {
-    const char *text;
-    size_t length;
-} ViewerLine;
-
-typedef struct {
-#if TINYFM_EMBEDDED_PROFILE
-    char data[VIEWER_MAX_BYTES + 1u];
-#else
-    char *data;
-    ViewerLine *lines;
-#endif
-    size_t byte_size;
-    size_t line_count;
-    size_t top_line;
-    size_t left_column;
-    char path[PATH_MAX];
-    bool open;
-    bool wrap;
-} Viewer;
-
 typedef enum {
     DIALOG_NONE = 0,
     DIALOG_MAKE_FOLDER,
@@ -204,7 +130,8 @@ typedef enum {
     DIALOG_OVERWRITE,
     DIALOG_QUIT,
     DIALOG_CHANGE_DRIVE,
-    DIALOG_FAST_FIND
+    DIALOG_FAST_FIND,
+    DIALOG_EDITOR_SAVE
 } DialogKind;
 
 typedef struct {
@@ -255,29 +182,6 @@ _Static_assert(ALIGN_SIZE(sizeof(App), _Alignof(max_align_t)) + MIN_SCRATCH_BYTE
                "App and scratch must fit in the app heap budget");
 #endif
 
-static const Style STYLE_PANEL = {COLOR_WHITE, COLOR_BLUE};
-static const Style STYLE_BORDER = {COLOR_LIGHT_CYAN, COLOR_BLUE};
-static const Style STYLE_HEADER = {COLOR_BRIGHT_YELLOW, COLOR_BLUE};
-static const Style STYLE_ACTIVE_TITLE = {COLOR_BLACK, COLOR_CYAN};
-/* FAR Default Highlighting (nc5pal2) on blue panels. */
-static const Style STYLE_DIRECTORY = {COLOR_WHITE, COLOR_BLUE};
-static const Style STYLE_FILE = {COLOR_LIGHT_CYAN, COLOR_BLUE};
-static const Style STYLE_EXECUTABLE = {COLOR_LIGHT_GREEN, COLOR_BLUE};
-static const Style STYLE_ARCHIVE = {COLOR_LIGHT_RED, COLOR_BLUE};
-static const Style STYLE_TEMPORARY = {COLOR_YELLOW, COLOR_BLUE};
-static const Style STYLE_HIDDEN = {COLOR_CYAN, COLOR_BLUE};
-static const Style STYLE_SELECTED = {COLOR_BLACK, COLOR_CYAN};
-/* FAR marks in yellow and keeps that yellow under the cursor. */
-static const Style STYLE_MARKED = {COLOR_BRIGHT_YELLOW, COLOR_BLUE};
-static const Style STYLE_MARKED_SELECTED = {COLOR_BRIGHT_YELLOW, COLOR_CYAN};
-static const Style STYLE_COMMAND = {COLOR_WHITE, COLOR_BLACK};
-static const Style STYLE_KEY_NUMBER = {COLOR_WHITE, COLOR_BLACK};
-static const Style STYLE_KEY_LABEL = {COLOR_BLACK, COLOR_CYAN};
-static const Style STYLE_KEY_DISABLED = {COLOR_DARK_GRAY, COLOR_CYAN};
-static const Style STYLE_DIALOG = {COLOR_BLACK, COLOR_LIGHT_GRAY};
-static const Style STYLE_DIALOG_TITLE = {COLOR_BRIGHT_YELLOW, COLOR_LIGHT_GRAY};
-static const Style STYLE_DIALOG_FIELD = {COLOR_WHITE, COLOR_BLACK};
-
 #if !TINYFM_EMBEDDED_PROFILE
 static char *duplicate_string(const char *source)
 {
@@ -290,226 +194,6 @@ static char *duplicate_string(const char *source)
 }
 #endif
 
-static uint32_t utf8_decode(const char **cursor)
-{
-    const unsigned char *text = (const unsigned char *)*cursor;
-    uint32_t codepoint = 0xfffdu;
-    size_t length = 1;
-
-    if (text[0] < 0x80u) {
-        codepoint = text[0];
-    } else if ((text[0] & 0xe0u) == 0xc0u &&
-               text[1] != 0 && (text[1] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x1fu) << 6u) |
-                    (uint32_t)(text[1] & 0x3fu);
-        length = 2;
-        if (codepoint < 0x80u) {
-            codepoint = 0xfffdu;
-            length = 1;
-        }
-    } else if ((text[0] & 0xf0u) == 0xe0u &&
-               text[1] != 0 && text[2] != 0 &&
-               (text[1] & 0xc0u) == 0x80u &&
-               (text[2] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x0fu) << 12u) |
-                    ((uint32_t)(text[1] & 0x3fu) << 6u) |
-                    (uint32_t)(text[2] & 0x3fu);
-        length = 3;
-        if (codepoint < 0x800u || (codepoint >= 0xd800u && codepoint <= 0xdfffu)) {
-            codepoint = 0xfffdu;
-            length = 1;
-        }
-    } else if ((text[0] & 0xf8u) == 0xf0u &&
-               text[1] != 0 && text[2] != 0 && text[3] != 0 &&
-               (text[1] & 0xc0u) == 0x80u &&
-               (text[2] & 0xc0u) == 0x80u &&
-               (text[3] & 0xc0u) == 0x80u) {
-        codepoint = ((uint32_t)(text[0] & 0x07u) << 18u) |
-                    ((uint32_t)(text[1] & 0x3fu) << 12u) |
-                    ((uint32_t)(text[2] & 0x3fu) << 6u) |
-                    (uint32_t)(text[3] & 0x3fu);
-        length = 4;
-        if (codepoint < 0x10000u || codepoint > 0x10ffffu) {
-            codepoint = 0xfffdu;
-            length = 1;
-        }
-    }
-
-    *cursor += length;
-    return codepoint;
-}
-
-static int unicode_width(uint32_t codepoint)
-{
-    if (codepoint == 0 || codepoint < 32u ||
-        (codepoint >= 0x7fu && codepoint < 0xa0u)) {
-        return 0;
-    }
-
-    if ((codepoint >= 0x0300u && codepoint <= 0x036fu) ||
-        (codepoint >= 0x1ab0u && codepoint <= 0x1affu) ||
-        (codepoint >= 0x1dc0u && codepoint <= 0x1dffu) ||
-        (codepoint >= 0x20d0u && codepoint <= 0x20ffu) ||
-        (codepoint >= 0xfe20u && codepoint <= 0xfe2fu)) {
-        return 0;
-    }
-
-    if ((codepoint >= 0x1100u && codepoint <= 0x115fu) ||
-        codepoint == 0x2329u || codepoint == 0x232au ||
-        (codepoint >= 0x2e80u && codepoint <= 0xa4cfu) ||
-        (codepoint >= 0xac00u && codepoint <= 0xd7a3u) ||
-        (codepoint >= 0xf900u && codepoint <= 0xfaffu) ||
-        (codepoint >= 0xfe10u && codepoint <= 0xfe19u) ||
-        (codepoint >= 0xfe30u && codepoint <= 0xfe6fu) ||
-        (codepoint >= 0xff00u && codepoint <= 0xff60u) ||
-        (codepoint >= 0xffe0u && codepoint <= 0xffe6u) ||
-        (codepoint >= 0x1f300u && codepoint <= 0x1faffu)) {
-        return 2;
-    }
-
-    return 1;
-}
-
-static const char *utf8_skip_columns(const char *text, int columns_to_skip)
-{
-    while (columns_to_skip > 0 && *text != '\0') {
-        columns_to_skip -= unicode_width(utf8_decode(&text));
-    }
-    return text;
-}
-
-static void text_append_char(char *buffer, size_t capacity, char character)
-{
-    size_t length = strlen(buffer);
-    if (length + 1 >= capacity) {
-        return;
-    }
-    buffer[length] = character;
-    buffer[length + 1] = '\0';
-}
-
-static void text_erase_last(char *buffer)
-{
-    size_t length = strlen(buffer);
-    if (length > 0) {
-        buffer[length - 1] = '\0';
-    }
-}
-
-static int utf8_width(const char *text)
-{
-    int width = 0;
-    while (*text != '\0') {
-        width += unicode_width(utf8_decode(&text));
-    }
-    return width;
-}
-
-static void screen_fill_rect(Screen *screen,
-                             int x,
-                             int y,
-                             int width,
-                             int height,
-                             uint32_t codepoint,
-                             Style style)
-{
-    for (int row = 0; row < height; ++row) {
-        for (int column = 0; column < width; ++column) {
-            screen_write(screen,
-                         x + column,
-                         y + row,
-                         codepoint,
-                         (uint8_t)style.foreground,
-                         (uint8_t)style.background);
-        }
-    }
-}
-
-static int screen_put_codepoint(Screen *screen,
-                                int x,
-                                int y,
-                                uint32_t codepoint,
-                                Style style)
-{
-    int width = unicode_width(codepoint);
-    if (width <= 0 || x < 0 || y < 0 || y >= screen->height || x >= screen->width) {
-        return 0;
-    }
-
-    if (width == 2 && x + 1 >= screen->width) {
-        codepoint = '?';
-        width = 1;
-    }
-
-    screen_write(screen,
-                 x,
-                 y,
-                 codepoint,
-                 (uint8_t)style.foreground,
-                 (uint8_t)style.background);
-
-    if (width == 2) {
-        screen_write(screen,
-                     x + 1,
-                     y,
-                     CELL_WIDE_CONTINUATION,
-                     (uint8_t)style.foreground,
-                     (uint8_t)style.background);
-    }
-    return width;
-}
-
-static int screen_draw_text(Screen *screen,
-                            int x,
-                            int y,
-                            const char *text,
-                            int width_limit,
-                            Style style)
-{
-    int used = 0;
-    const char *cursor = text;
-
-    while (*cursor != '\0' && used < width_limit) {
-        uint32_t codepoint = utf8_decode(&cursor);
-        int character_width = unicode_width(codepoint);
-        if (character_width == 0) {
-            continue;
-        }
-        if (used + character_width > width_limit) {
-            break;
-        }
-
-        used += screen_put_codepoint(screen, x + used, y, codepoint, style);
-    }
-    return used;
-}
-
-static void screen_fit_text(Screen *screen,
-                            int x,
-                            int y,
-                            const char *text,
-                            int width,
-                            Style style)
-{
-    if (width <= 0) {
-        return;
-    }
-    screen_fill_rect(screen, x, y, width, 1, ' ', style);
-    screen_draw_text(screen, x, y, text, width, style);
-}
-
-static void screen_repeat(Screen *screen,
-                          int x,
-                          int y,
-                          int count,
-                          uint32_t codepoint,
-                          Style style)
-{
-    for (int index = 0; index < count; ++index) {
-        screen_put_codepoint(screen, x + index, y, codepoint, style);
-    }
-}
-
 static void panel_set_status(Panel *panel, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 
@@ -521,63 +205,10 @@ static void panel_set_status(Panel *panel, const char *format, ...)
     va_end(arguments);
 }
 
-static bool path_is_root(const char *path)
-{
-#ifdef _WIN32
-    return strlen(path) == 3 && isalpha((unsigned char)path[0]) && path[1] == ':' &&
-           (path[2] == '\\' || path[2] == '/');
-#else
-    return strcmp(path, "/") == 0;
-#endif
-}
-
-static char path_separator(void)
-{
-#ifdef _WIN32
-    return '\\';
-#else
-    return '/';
-#endif
-}
-
-/* Adds one name to a path already in the buffer. A tree walk can push and cut
- * back the same buffer instead of carrying a fresh path down every level. */
-static bool path_push(char *path, size_t capacity, const char *name)
-{
-    size_t length = strlen(path);
-    size_t left = capacity - length;
-    bool has_separator = length > 0 &&
-                         (path[length - 1] == '/' || path[length - 1] == '\\');
-
-    int written = has_separator
-                ? snprintf(path + length, left, "%s", name)
-                : snprintf(path + length, left, "%c%s", path_separator(), name);
-    return written >= 0 && (size_t)written < left;
-}
-
-static bool path_join(char *output, size_t capacity, const char *directory, const char *name)
-{
-    int written = snprintf(output, capacity, "%s", directory);
-    return written >= 0 && (size_t)written < capacity &&
-           path_push(output, capacity, name);
-}
-
 #ifdef _WIN32
 /* FILETIME is 100ns ticks from 1601-01-01; Unix time is seconds from 1970-01-01. */
 #define FILETIME_UNIX_EPOCH 116444736000000000ULL
 #define FILETIME_TICKS_PER_SECOND 10000000ULL
-
-static bool utf8_to_wide(const char *utf8, wchar_t *wide, size_t capacity)
-{
-    return capacity > 0 &&
-           MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, (int)capacity) > 0;
-}
-
-static bool wide_to_utf8(const wchar_t *wide, char *utf8, size_t capacity)
-{
-    return capacity > 0 &&
-           WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)capacity, NULL, NULL) > 0;
-}
 
 static time_t filetime_to_time_t(FILETIME file_time)
 {
@@ -604,22 +235,6 @@ static bool wide_find_pattern(const wchar_t *directory, wchar_t *pattern, size_t
     }
     wcscat(pattern, L"*");
     return true;
-}
-
-static FILE *fopen_utf8(const char *path, const char *mode)
-{
-    wchar_t wide_path[PATH_MAX];
-    wchar_t wide_mode[16];
-    if (!utf8_to_wide(path, wide_path, PATH_MAX) ||
-        !utf8_to_wide(mode, wide_mode, sizeof(wide_mode) / sizeof(wide_mode[0]))) {
-        return NULL;
-    }
-    return _wfopen(wide_path, wide_mode);
-}
-#else
-static FILE *fopen_utf8(const char *path, const char *mode)
-{
-    return fopen(path, mode);
 }
 #endif
 
@@ -768,19 +383,6 @@ static void panel_format_location(const Panel *panel, char *output, size_t capac
 
     snprintf(output, capacity, "%s", panel->path);
 }
-
-#if TINYFM_ZIP_SUPPORT
-static const char *path_base_name(const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    const char *backslash = strrchr(path, '\\');
-    const char *last = slash;
-    if (backslash != NULL && (last == NULL || backslash > last)) {
-        last = backslash;
-    }
-    return last == NULL ? path : last + 1;
-}
-#endif
 
 static char *panel_intern_name(Panel *panel, const char *source)
 {
@@ -1822,15 +1424,6 @@ static bool fill_local_time(time_t value, struct tm *local_time)
 #endif
 }
 
-static void format_clock(char *output, size_t capacity)
-{
-    struct tm local_time;
-    if (!fill_local_time(time(NULL), &local_time)) {
-        snprintf(output, capacity, "--:--");
-        return;
-    }
-    strftime(output, capacity, "%H:%M", &local_time);
-}
 
 static void format_time(time_t value, char *output, size_t capacity)
 {
@@ -2195,66 +1788,6 @@ static void draw_panel(Screen *screen,
     draw_panel_footer(screen, panel, x, y, width, height);
 }
 
-typedef struct {
-    const char *number;
-    const char *label;
-    bool enabled;
-} KeyBarItem;
-
-static void draw_key_bar(Screen *screen, int row, int columns, const Viewer *viewer)
-{
-    const bool in_viewer = viewer != NULL;
-    const KeyBarItem items[] = {
-        {"1", "Help", false},
-        {"2", in_viewer ? (viewer->wrap ? "UnWrap" : "Wrap") : "User", in_viewer},
-        {"3", "View", !in_viewer},
-        {"4", "Edit…", false},
-        {"5", "Copy", !in_viewer},
-        {"6", "Move", !in_viewer},
-        {"7", "MkFolder", !in_viewer},
-        {"8", "Delete", !in_viewer},
-        {"9", "Menu", false},
-        {"10", "Quit", true}
-    };
-    const int item_count = (int)(sizeof(items) / sizeof(items[0]));
-
-    if (columns <= 0 || item_count <= 0) {
-        return;
-    }
-
-    int base_width = columns / item_count;
-    int remainder = columns % item_count;
-    int x = 0;
-
-    for (int index = 0; index < item_count; ++index) {
-        int slot_width = base_width + (index < remainder ? 1 : 0);
-        if (slot_width <= 0) {
-            continue;
-        }
-
-        Style label_style = items[index].enabled ? STYLE_KEY_LABEL : STYLE_KEY_DISABLED;
-        int number_width = utf8_width(items[index].number);
-        if (number_width > slot_width) {
-            number_width = slot_width;
-        }
-
-        screen_fill_rect(screen, x, row, number_width, 1, ' ', STYLE_KEY_NUMBER);
-        screen_draw_text(screen, x, row, items[index].number, number_width, STYLE_KEY_NUMBER);
-
-        int label_width = slot_width - number_width;
-        if (label_width > 0) {
-            screen_fit_text(screen,
-                            x + number_width,
-                            row,
-                            items[index].label,
-                            label_width,
-                            label_style);
-        }
-
-        x += slot_width;
-    }
-}
-
 static int draw_command_line(Screen *screen, const App *app, int row, int columns)
 {
     screen_fill_rect(screen, 0, row, columns, 1, ' ', STYLE_COMMAND);
@@ -2364,35 +1897,6 @@ static bool dialog_takes_text(DialogKind kind)
 #endif
 }
 
-static void draw_dialog_frame(Screen *screen,
-                              int x,
-                              int y,
-                              int dialog_width,
-                              int dialog_height,
-                              const char *title)
-{
-    const int inner_width = dialog_width - 2;
-    screen_fill_rect(screen, x, y, dialog_width, dialog_height, ' ', STYLE_DIALOG);
-
-    screen_put_codepoint(screen, x, y, U'┌', STYLE_DIALOG);
-    screen_repeat(screen, x + 1, y, inner_width, U'─', STYLE_DIALOG);
-    screen_put_codepoint(screen, x + dialog_width - 1, y, U'┐', STYLE_DIALOG);
-
-    int title_width = utf8_width(title);
-    if (title_width > inner_width - 2) {
-        title_width = inner_width - 2;
-    }
-    screen_draw_text(screen, x + 2, y, title, title_width, STYLE_DIALOG_TITLE);
-
-    for (int row = 1; row < dialog_height - 1; ++row) {
-        screen_put_codepoint(screen, x, y + row, U'│', STYLE_DIALOG);
-        screen_put_codepoint(screen, x + dialog_width - 1, y + row, U'│', STYLE_DIALOG);
-    }
-
-    screen_put_codepoint(screen, x, y + dialog_height - 1, U'└', STYLE_DIALOG);
-    screen_repeat(screen, x + 1, y + dialog_height - 1, inner_width, U'─', STYLE_DIALOG);
-    screen_put_codepoint(screen, x + dialog_width - 1, y + dialog_height - 1, U'┘', STYLE_DIALOG);
-}
 
 static void root_label(const char *root, char *output, size_t capacity)
 {
@@ -2567,6 +2071,11 @@ static void draw_dialog(Screen *screen,
             prompt = "Do you want to quit tinyfm?";
             hint = "Enter - Quit   Esc - Cancel";
             break;
+        case DIALOG_EDITOR_SAVE:
+            title = "Save";
+            prompt = "Save changes?";
+            hint = "Enter - Save   N - No   Esc - Cancel";
+            break;
         default:
             return;
     }
@@ -2655,7 +2164,22 @@ static bool draw_app(App *app)
     bool cursor_visible = false;
 #endif
 
-    draw_key_bar(&app->screen, rows - 1, columns, NULL);
+    {
+        const KeyBarItem items[] = {
+            {"1", "Help", false},
+            {"2", "User", false},
+            {"3", "View", true},
+            {"4", "Edit", true},
+            {"5", "Copy", true},
+            {"6", "Move", true},
+            {"7", "MkFolder", true},
+            {"8", "Delete", true},
+            {"9", "Menu", false},
+            {"10", "Quit", true}
+        };
+        draw_key_bar(&app->screen, rows - 1, columns, items,
+                     (int)(sizeof(items) / sizeof(items[0])));
+    }
     draw_clock(&app->screen, columns);
     if (app->dialog.kind != DIALOG_NONE) {
         cursor_visible = false;
@@ -2885,413 +2409,86 @@ static void toggle_show_hidden(Panel *panel)
                                         : "Hidden/system files: hidden");
 }
 
-static void viewer_close(Viewer *viewer)
-{
-    bool wrap = viewer->wrap;
-#if !TINYFM_EMBEDDED_PROFILE
-    free(viewer->data);
-    free(viewer->lines);
-#endif
-    memset(viewer, 0, sizeof(*viewer));
-    viewer->wrap = wrap;
-}
 
-static ViewerLine viewer_line_at(const Viewer *viewer, size_t line_index)
-{
-    ViewerLine line = {.text = "", .length = 0};
-    if (line_index >= viewer->line_count) {
-        return line;
-    }
+
+
+
+
+
+
+
+
+
 
 #if !TINYFM_EMBEDDED_PROFILE
-    return viewer->lines[line_index];
-#else
-    size_t current = 0;
-    size_t start = 0;
-    for (size_t index = 0; index <= viewer->byte_size; ++index) {
-        if (index == viewer->byte_size || viewer->data[index] == '\n') {
-            if (current == line_index) {
-                size_t end = index;
-                if (end > start && viewer->data[end - 1u] == '\r') {
-                    --end;
-                }
-                line.text = viewer->data + start;
-                line.length = end - start;
-                return line;
-            }
-            ++current;
-            start = index + 1u;
-        }
-    }
-    return line;
-#endif
-}
-
-static bool viewer_open(Viewer *viewer, const char *path)
-{
-    FILE *file = fopen_utf8(path, "rb");
-    if (file == NULL) {
-        return false;
-    }
-
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fclose(file);
-        return false;
-    }
-    long file_size = ftell(file);
-    if (file_size < 0 || (unsigned long)file_size > VIEWER_MAX_BYTES) {
-        fclose(file);
-        errno = file_size < 0 ? EIO : EFBIG;
-        return false;
-    }
-    if (fseek(file, 0, SEEK_SET) != 0) {
-        fclose(file);
-        return false;
-    }
-
-    size_t size = (size_t)file_size;
-#if TINYFM_EMBEDDED_PROFILE
-    if (size > 0 && fread(viewer->data, 1, size, file) != size) {
-        fclose(file);
-        return false;
-    }
-    fclose(file);
-    viewer->data[size] = '\0';
-#else
-    char *data = malloc(size + 1u);
-    if (data == NULL) {
-        fclose(file);
-        return false;
-    }
-    if (size > 0 && fread(data, 1, size, file) != size) {
-        free(data);
-        fclose(file);
-        return false;
-    }
-    fclose(file);
-    data[size] = '\0';
-#endif
-
-#if TINYFM_EMBEDDED_PROFILE
-    const char *content = viewer->data;
-#else
-    const char *content = data;
-#endif
-    size_t line_count = 1;
-    for (size_t index = 0; index < size; ++index) {
-        if (content[index] == '\n') {
-            ++line_count;
-        }
-    }
-
-#if !TINYFM_EMBEDDED_PROFILE
-    ViewerLine *lines = calloc(line_count, sizeof(*lines));
-    if (lines == NULL) {
-        free(data);
-        return false;
-    }
-    size_t line_index = 0;
-    size_t line_start = 0;
-    for (size_t index = 0; index <= size; ++index) {
-        if (index != size && data[index] != '\n') {
-            continue;
-        }
-        size_t line_end = index;
-        if (line_end > line_start && data[line_end - 1u] == '\r') {
-            --line_end;
-        }
-        lines[line_index++] = (ViewerLine){data + line_start, line_end - line_start};
-        line_start = index + 1u;
-    }
-    viewer_close(viewer);
-    viewer->data = data;
-    viewer->lines = lines;
-#endif
-
-    snprintf(viewer->path, sizeof(viewer->path), "%s", path);
-    viewer->byte_size = size;
-    viewer->line_count = line_count;
-    viewer->top_line = 0;
-    viewer->left_column = 0;
-    viewer->open = true;
-    return true;
-}
-
-static int viewer_content_rows(int rows)
-{
-    int content = rows - 2;
-    return content > 0 ? content : 1;
-}
-
-static size_t viewer_max_top(const Viewer *viewer, int rows)
-{
-    if (viewer->line_count == 0) {
-        return 0;
-    }
-    if (viewer->wrap) {
-        return viewer->line_count - 1;
-    }
-    size_t content_rows = (size_t)viewer_content_rows(rows);
-    return viewer->line_count > content_rows ? viewer->line_count - content_rows : 0;
-}
-
-static void viewer_move(App *app, Key key)
-{
-    Viewer *viewer = &app->viewer;
-    if (viewer->line_count == 0) {
-        return;
-    }
-
-    int rows;
-    terminal_get_size(&app->terminal, NULL, &rows);
-    size_t content_rows = (size_t)viewer_content_rows(rows);
-    size_t max_top = viewer_max_top(viewer, rows);
-
-    switch (key) {
-        case KEY_UP:
-            if (viewer->top_line > 0) {
-                --viewer->top_line;
-            }
-            break;
-        case KEY_DOWN:
-            if (viewer->top_line < max_top) {
-                ++viewer->top_line;
-            }
-            break;
-        case KEY_LEFT:
-            if (!viewer->wrap && viewer->left_column > 0) {
-                --viewer->left_column;
-            }
-            break;
-        case KEY_RIGHT:
-            if (!viewer->wrap) {
-                ++viewer->left_column;
-            }
-            break;
-        case KEY_PAGE_UP:
-            viewer->top_line = viewer->top_line > content_rows ? viewer->top_line - content_rows : 0;
-            break;
-        case KEY_PAGE_DOWN:
-            viewer->top_line = viewer->top_line + content_rows < max_top
-                             ? viewer->top_line + content_rows
-                             : max_top;
-            break;
-        case KEY_HOME:
-            viewer->top_line = 0;
-            viewer->left_column = 0;
-            break;
-        case KEY_END:
-            viewer->top_line = max_top;
-            break;
-        default:
-            break;
-    }
-}
-
-static size_t viewer_line_width(const ViewerLine *line)
-{
-    const char *cursor = line->text;
-    const char *end = line->text + line->length;
-    size_t width = 0;
-
-    while (cursor < end) {
-        if (*cursor == '\t') {
-            width = (width + 8) / 8 * 8;
-            ++cursor;
-            continue;
-        }
-
-        const char *previous = cursor;
-        uint32_t codepoint = utf8_decode(&cursor);
-        if (cursor == previous) {
-            codepoint = (unsigned char)*previous;
-            ++cursor;
-        }
-        if (codepoint < 32u || codepoint == 127u) {
-            codepoint = '.';
-        }
-
-        int char_width = unicode_width(codepoint);
-        width += char_width > 0 ? (size_t)char_width : 1u;
-    }
-    return width;
-}
-
-static void draw_viewer_line(Screen *screen,
-                             int row,
-                             int columns,
-                             const ViewerLine *line,
-                             size_t left_column)
-{
-    screen_fill_rect(screen, 0, row, columns, 1, ' ', STYLE_PANEL);
-    if (columns <= 0 || line->text == NULL) {
-        return;
-    }
-
-    const char *cursor = line->text;
-    const char *end = line->text + line->length;
-    size_t visual_column = 0;
-    int x = 0;
-
-    while (cursor < end && x < columns) {
-        if (*cursor == '\t') {
-            size_t tab_stop = (visual_column + 8) / 8 * 8;
-            while (visual_column < tab_stop && x < columns) {
-                if (visual_column >= left_column) {
-                    screen_put_codepoint(screen, x++, row, ' ', STYLE_PANEL);
-                }
-                ++visual_column;
-            }
-            ++cursor;
-            continue;
-        }
-
-        const char *previous = cursor;
-        uint32_t codepoint = utf8_decode(&cursor);
-        if (cursor == previous) {
-            codepoint = (unsigned char)*previous;
-            ++cursor;
-        }
-        if (codepoint < 32u || codepoint == 127u) {
-            codepoint = '.';
-        }
-
-        int width = unicode_width(codepoint);
-        if (width <= 0) {
-            width = 1;
-        }
-        if (visual_column < left_column) {
-            visual_column += (size_t)width;
-            continue;
-        }
-        if (x + width > columns) {
-            break;
-        }
-        screen_put_codepoint(screen, x, row, codepoint, STYLE_PANEL);
-        x += width;
-        visual_column += (size_t)width;
-    }
-}
-
-static int viewer_percent(const Viewer *viewer, int rows)
-{
-    size_t max_top = viewer_max_top(viewer, rows);
-    if (max_top == 0) {
-        return 100;
-    }
-    return (int)((viewer->top_line * 100u) / max_top);
-}
-
-static void draw_viewer_status(Screen *screen, const Viewer *viewer, int columns, int rows)
-{
-    char clock[8];
-    format_clock(clock, sizeof(clock));
-
-    char percent_text[8];
-    snprintf(percent_text, sizeof(percent_text), "%d%%", viewer_percent(viewer, rows));
-
-    char status[128];
-    snprintf(status,
-             sizeof(status),
-             "│t│ANSI │%-9zu│Col %-3zu│%-4s│%s",
-             viewer->byte_size,
-             viewer->wrap ? 0u : viewer->left_column,
-             percent_text,
-             clock);
-
-    int status_width = utf8_width(status);
-    if (status_width > columns) {
-        status_width = columns;
-    }
-    int path_width = columns - status_width;
-
-    screen_fill_rect(screen, 0, 0, columns, 1, ' ', STYLE_SELECTED);
-    if (path_width > 0) {
-        const char *path = viewer->path;
-        int path_text_width = utf8_width(path);
-        if (path_text_width > path_width) {
-            path = utf8_skip_columns(path, path_text_width - path_width);
-        }
-        screen_draw_text(screen, 0, 0, path, path_width, STYLE_SELECTED);
-    }
-    if (status_width > 0) {
-        screen_draw_text(screen, columns - status_width, 0, status, status_width, STYLE_SELECTED);
-    }
-}
-
-static bool draw_viewer(App *app)
-{
-    scratch_reset(&app->scratch);
-
-    int columns;
-    int rows;
-    if (!ensure_screen_size(app, &columns, &rows)) {
-        return false;
-    }
-
-    screen_clear(&app->screen, ' ', (uint8_t)STYLE_PANEL.foreground, (uint8_t)STYLE_PANEL.background);
-    draw_viewer_status(&app->screen, &app->viewer, columns, rows);
-
-    int content_rows = viewer_content_rows(rows);
-    size_t line_index = app->viewer.top_line;
-    for (int row = 1; row <= content_rows && line_index < app->viewer.line_count; ) {
-        ViewerLine line_storage = viewer_line_at(&app->viewer, line_index);
-        const ViewerLine *line = &line_storage;
-        if (!app->viewer.wrap) {
-            draw_viewer_line(&app->screen, row, columns, line, app->viewer.left_column);
-            ++row;
-            ++line_index;
-            continue;
-        }
-
-        size_t width = viewer_line_width(line);
-        size_t offset = 0;
-        do {
-            draw_viewer_line(&app->screen, row, columns, line, offset);
-            ++row;
-            offset += (size_t)columns;
-        } while (offset < width && row <= content_rows);
-        ++line_index;
-    }
-
-    draw_key_bar(&app->screen, rows - 1, columns, &app->viewer);
-    terminal_set_cursor(&app->terminal, 0, 0, false);
-    return terminal_present(&app->terminal, &app->screen, &app->scratch);
-}
-
-#if !TINYFM_EMBEDDED_PROFILE
+/* Iterative directory walk for a size total. The recursive form put a PATH_MAX
+ * buffer on the stack per level, so walking a deep tree overflowed the 6 KiB
+ * embedded stack. An explicit stack keeps one path buffer and a depth counter. */
 static bool add_directory_size(const char *path, int64_t *total)
 {
-    DIR *directory = opendir(path);
-    if (directory == NULL) {
+    struct {
+        char dir_path[PATH_MAX];
+        unsigned depth;
+    } stack[COPY_MAX_DEPTH + 1u];
+    unsigned stack_count = 0;
+
+    if (stack_count >= sizeof(stack) / sizeof(stack[0])) {
+        errno = ENAMETOOLONG;
         return false;
     }
+    snprintf(stack[stack_count].dir_path, sizeof(stack[0].dir_path), "%s", path);
+    stack[stack_count].depth = 0;
+    ++stack_count;
 
-    for (;;) {
-        struct dirent *item = readdir(directory);
-        if (item == NULL) {
-            break;
-        }
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
+    while (stack_count > 0) {
+        struct {
+            char dir_path[PATH_MAX];
+            unsigned depth;
+        } current;
+        --stack_count;
+        memcpy(current.dir_path, stack[stack_count].dir_path, sizeof(current.dir_path));
+        current.depth = stack[stack_count].depth;
+
+        DIR *directory = opendir(current.dir_path);
+        if (directory == NULL) {
             continue;
         }
 
-        char child_path[PATH_MAX];
-        if (!path_join(child_path, sizeof(child_path), path, item->d_name)) {
-            continue;
+        const size_t dir_length = strlen(current.dir_path);
+        for (;;) {
+            struct dirent *item = readdir(directory);
+            if (item == NULL) {
+                break;
+            }
+            if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) {
+                continue;
+            }
+
+            current.dir_path[dir_length] = '\0';
+            if (!path_push(current.dir_path, PATH_MAX, item->d_name)) {
+                continue;
+            }
+            struct stat metadata;
+            if (stat(current.dir_path, &metadata) != 0) {
+                continue;
+            }
+            if (S_ISDIR(metadata.st_mode)) {
+                if (current.depth + 1u < COPY_MAX_DEPTH &&
+                    stack_count < sizeof(stack) / sizeof(stack[0])) {
+                    memcpy(stack[stack_count].dir_path,
+                           current.dir_path,
+                           sizeof(stack[0].dir_path));
+                    stack[stack_count].depth = current.depth + 1u;
+                    ++stack_count;
+                }
+            } else if (S_ISREG(metadata.st_mode)) {
+                *total += (int64_t)metadata.st_size;
+            }
         }
-        struct stat metadata;
-        if (stat(child_path, &metadata) != 0) {
-            continue;
-        }
-        if (S_ISDIR(metadata.st_mode)) {
-            (void)add_directory_size(child_path, total);
-        } else if (S_ISREG(metadata.st_mode)) {
-            *total += (int64_t)metadata.st_size;
-        }
+
+        closedir(directory);
     }
 
-    closedir(directory);
     return true;
 }
 
@@ -3318,14 +2515,21 @@ static void calculate_selected_directory_size(Panel *panel, FileEntry *entry)
 }
 #endif
 
-static void view_selected_file(App *app, Panel *panel)
+static void open_selected_file(App *app, Panel *panel, bool editing)
 {
     FileEntry *entry = panel_selected_entry(panel);
     if (entry == NULL || panel_in_zip(panel)) {
+        if (panel_in_zip(panel)) {
+            panel_set_status(panel, editing ? "Cannot edit inside zip" : "Cannot view inside zip");
+        }
         return;
     }
 
     if (entry->kind != ENTRY_FILE) {
+        if (editing) {
+            panel_set_status(panel, "Cannot edit a folder");
+            return;
+        }
 #if TINYFM_EMBEDDED_PROFILE
         panel_set_status(panel, "Folder size is not available in low-memory mode");
 #else
@@ -3339,44 +2543,23 @@ static void view_selected_file(App *app, Panel *panel)
         return;
     }
 
-    if (!viewer_open(&app->viewer, full_path)) {
-        panel_set_status(panel, "Cannot view: %s", strerror(errno));
+    if (!viewer_open(&app->viewer, full_path, editing)) {
+        panel_set_status(panel,
+                         editing ? "Cannot edit: %s" : "Cannot view: %s",
+                         strerror(errno));
     }
 }
 
-static void handle_viewer_key(App *app, Input input)
+static void view_selected_file(App *app, Panel *panel)
 {
-    switch (input.key) {
-        case KEY_UP:
-        case KEY_DOWN:
-        case KEY_LEFT:
-        case KEY_RIGHT:
-        case KEY_HOME:
-        case KEY_END:
-        case KEY_PAGE_UP:
-        case KEY_PAGE_DOWN:
-            viewer_move(app, input.key);
-            break;
-
-        case KEY_F2:
-            app->viewer.wrap = !app->viewer.wrap;
-            app->viewer.left_column = 0;
-            break;
-
-        case KEY_ESCAPE:
-        case KEY_F10:
-            viewer_close(&app->viewer);
-            break;
-
-        case KEY_QUIT:
-            viewer_close(&app->viewer);
-            app->running = false;
-            break;
-
-        default:
-            break;
-    }
+    open_selected_file(app, panel, false);
 }
+
+static void edit_selected_file(App *app, Panel *panel)
+{
+    open_selected_file(app, panel, true);
+}
+
 
 #if TINYFM_SHELL_SUPPORT
 static void run_command(App *app)
@@ -3562,11 +2745,6 @@ static bool path_is_within(const char *parent, const char *child)
            child[length] == '\0' || child[length] == '/' || child[length] == '\\';
 }
 
-static bool path_exists(const char *path)
-{
-    struct stat metadata;
-    return stat(path, &metadata) == 0;
-}
 
 /* The only step that needs a data buffer. It must stay out of line: inlined
  * into the tree walk, its buffer would sit in every level's stack frame. */
@@ -4402,6 +3580,15 @@ static void handle_dialog_key(App *app, Input input)
                     dialog_close(app);
                     app->running = false;
                     break;
+                case DIALOG_EDITOR_SAVE:
+                    if (viewer_commit_line(&app->viewer) &&
+                        viewer_save(&app->viewer)) {
+                        viewer_close(&app->viewer);
+                        dialog_close(app);
+                        refresh_panel(&app->panels[0]);
+                        refresh_panel(&app->panels[1]);
+                    }
+                    break;
                 default:
                     break;
             }
@@ -4414,6 +3601,14 @@ static void handle_dialog_key(App *app, Input input)
             break;
 
         case KEY_CHAR:
+            if (app->dialog.kind == DIALOG_EDITOR_SAVE &&
+                (input.character == 'n' || input.character == 'N')) {
+                viewer_close(&app->viewer);
+                dialog_close(app);
+                refresh_panel(&app->panels[0]);
+                refresh_panel(&app->panels[1]);
+                break;
+            }
             if (dialog_takes_text(app->dialog.kind)) {
                 text_append_char(app->dialog.text, DIALOG_TEXT_CAPACITY, input.character);
             }
@@ -4516,6 +3711,18 @@ static void handle_panel_key(App *app, Input input)
 
         case KEY_F3:
             view_selected_file(app, active);
+            break;
+
+        case KEY_F4:
+            edit_selected_file(app, active);
+            break;
+
+        case KEY_DELETE:
+            break;
+
+        case KEY_CTRL_HOME:
+        case KEY_CTRL_END:
+            panel_set_status(active, "Ctrl+Home/End not implemented yet");
             break;
 
 #if !TINYFM_EMBEDDED_PROFILE
@@ -4745,14 +3952,45 @@ int tinyfm_run(int argument_count,
         }
 
         if (app->viewer.open) {
-            if (!draw_viewer(app)) {
+            if (!viewer_draw(&app->viewer, &app->terminal, &app->screen, &app->scratch)) {
                 app->running = false;
                 draw_failed = true;
                 break;
             }
+            if (app->dialog.kind == DIALOG_EDITOR_SAVE) {
+                int columns = 0;
+                int rows = 0;
+                terminal_get_size(&app->terminal, &columns, &rows);
+                int cursor_x = 0;
+                int cursor_y = 0;
+                bool cursor_visible = false;
+                draw_dialog(&app->screen, app, columns, rows, &cursor_x, &cursor_y, &cursor_visible);
+                terminal_set_cursor(&app->terminal, cursor_x, cursor_y, cursor_visible);
+                if (!terminal_present(&app->terminal, &app->screen, &app->scratch)) {
+                    app->running = false;
+                    draw_failed = true;
+                    break;
+                }
+            }
             Input input = terminal_read_input(CLOCK_UPDATE_MS);
-            if (input.key != KEY_NONE) {
-                handle_viewer_key(app, input);
+            if (input.key == KEY_NONE) {
+                continue;
+            }
+            if (app->dialog.kind == DIALOG_EDITOR_SAVE) {
+                handle_dialog_key(app, input);
+                continue;
+            }
+            int columns = 0;
+            int rows = 0;
+            terminal_get_size(&app->terminal, &columns, &rows);
+            ViewerAction action = viewer_handle_key(&app->viewer, input, columns, rows);
+            if (action == VIEWER_ASK_SAVE) {
+                dialog_open(app, DIALOG_EDITOR_SAVE);
+            } else if (action == VIEWER_CLOSE) {
+                refresh_panel(&app->panels[0]);
+                refresh_panel(&app->panels[1]);
+            } else if (action == VIEWER_QUIT) {
+                app->running = false;
             }
             continue;
         }
