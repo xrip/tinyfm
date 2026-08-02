@@ -131,6 +131,10 @@ typedef enum {
     DIALOG_QUIT,
     DIALOG_CHANGE_DRIVE,
     DIALOG_FAST_FIND,
+#if !TINYFM_EMBEDDED_PROFILE
+    DIALOG_MARK_MASK,
+    DIALOG_UNMARK_MASK,
+#endif
 #if TINYFM_EDITOR
     DIALOG_EDITOR_SAVE
 #endif
@@ -1130,12 +1134,38 @@ static void panel_toggle_marked(Panel *panel)
     }
 }
 
-/* Marks the same set Insert can reach, so both keys agree. */
-static void panel_set_all_marked(Panel *panel, bool marked)
+static void panel_invert_marks(Panel *panel)
 {
     for (size_t index = 0; index < panel->entry_count; ++index) {
-        if (panel->entries[index].kind != ENTRY_PARENT) {
-            panel->entries[index].marked = marked;
+        if (panel->entries[index].kind == ENTRY_FILE) {
+            panel->entries[index].marked = !panel->entries[index].marked;
+        }
+    }
+}
+
+static void panel_set_mask_marked(Panel *panel, const char *mask, bool marked)
+{
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        FileEntry *entry = &panel->entries[index];
+        if (entry->kind == ENTRY_FILE && match_glob_ci(mask, entry->name)) {
+            entry->marked = marked;
+        }
+    }
+}
+
+static void panel_set_current_extension_marked(Panel *panel, bool marked)
+{
+    FileEntry *current = panel_selected_entry(panel);
+    if (current == NULL || current->kind != ENTRY_FILE) {
+        return;
+    }
+
+    const char *extension = file_extension(current->name);
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        FileEntry *entry = &panel->entries[index];
+        if (entry->kind == ENTRY_FILE &&
+            compare_names(file_extension(entry->name), extension) == 0) {
+            entry->marked = marked;
         }
     }
 }
@@ -1911,6 +1941,11 @@ static bool dialog_takes_text(DialogKind kind)
     if (kind == DIALOG_MAKE_FOLDER || kind == DIALOG_RENAME) {
         return true;
     }
+#if !TINYFM_EMBEDDED_PROFILE
+    if (kind == DIALOG_MARK_MASK || kind == DIALOG_UNMARK_MASK) {
+        return true;
+    }
+#endif
 #if TINYFM_EMBEDDED_PROFILE
     return false;
 #else
@@ -2063,6 +2098,18 @@ static void draw_dialog(Screen *screen,
             prompt = "New name";
             hint = "Enter - Rename   Esc - Cancel";
             break;
+#if !TINYFM_EMBEDDED_PROFILE
+        case DIALOG_MARK_MASK:
+            title = "Mark";
+            prompt = "File mask";
+            hint = "Enter - Mark   Esc - Cancel";
+            break;
+        case DIALOG_UNMARK_MASK:
+            title = "Unmark";
+            prompt = "File mask";
+            hint = "Enter - Unmark   Esc - Cancel";
+            break;
+#endif
         case DIALOG_DELETE:
             title = "Delete";
             prompt = "Delete";
@@ -2953,6 +3000,21 @@ static void dialog_open(App *app, DialogKind kind)
 #endif
 }
 
+#if !TINYFM_EMBEDDED_PROFILE
+static void dialog_open_mark_mask(App *app, bool marked)
+{
+    dialog_open(app, marked ? DIALOG_MARK_MASK : DIALOG_UNMARK_MASK);
+    snprintf(app->dialog.text, sizeof(app->dialog.text), "*.*");
+}
+
+static void dialog_confirm_mark_mask(App *app, bool marked)
+{
+    Panel *panel = &app->panels[app->active_panel];
+    panel_set_mask_marked(panel, app->dialog.text, marked);
+    dialog_close(app);
+}
+#endif
+
 #if TINYFM_EDITOR
 /* Leave the editor once the save prompt has been answered. Both panels are
  * refreshed because the edited file may have changed size. */
@@ -3612,6 +3674,14 @@ static void handle_dialog_key(App *app, Input input)
                 case DIALOG_RENAME:
                     dialog_confirm_rename(app);
                     break;
+#if !TINYFM_EMBEDDED_PROFILE
+                case DIALOG_MARK_MASK:
+                    dialog_confirm_mark_mask(app, true);
+                    break;
+                case DIALOG_UNMARK_MASK:
+                    dialog_confirm_mark_mask(app, false);
+                    break;
+#endif
                 case DIALOG_DELETE:
                     dialog_confirm_delete(app);
                     break;
@@ -3788,12 +3858,24 @@ static void handle_panel_key(App *app, Input input)
             panel_toggle_marked(active);
             break;
 
-        case KEY_MARK_ALL:
-            panel_set_all_marked(active, true);
+        case KEY_INVERT_MARKS:
+            panel_invert_marks(active);
             break;
 
-        case KEY_UNMARK_ALL:
-            panel_set_all_marked(active, false);
+        case KEY_MARK_MASK:
+            if (input.ctrl) {
+                panel_set_current_extension_marked(active, true);
+            } else {
+                dialog_open_mark_mask(app, true);
+            }
+            break;
+
+        case KEY_UNMARK_MASK:
+            if (input.ctrl) {
+                panel_set_current_extension_marked(active, false);
+            } else {
+                dialog_open_mark_mask(app, false);
+            }
             break;
 #endif
 
@@ -3855,8 +3937,9 @@ static void handle_panel_key(App *app, Input input)
         case KEY_F2:
 #if TINYFM_EMBEDDED_PROFILE
         case KEY_MARK: /* No marking in embedded: one entry at a time. */
-        case KEY_MARK_ALL:
-        case KEY_UNMARK_ALL:
+        case KEY_INVERT_MARKS:
+        case KEY_MARK_MASK:
+        case KEY_UNMARK_MASK:
         case KEY_CTRL_F8:
         case KEY_CTRL_F9:
 #endif

@@ -682,8 +682,9 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
         case VK_F8: input.key = KEY_F8; return input;
         case VK_F10: input.key = KEY_F10; return input;
         case VK_RETURN: input.key = KEY_ENTER; return input;
-        case VK_ADD: input.key = KEY_MARK_ALL; return input;
-        case VK_SUBTRACT: input.key = KEY_UNMARK_ALL; return input;
+        case VK_MULTIPLY: input.key = KEY_INVERT_MARKS; return input;
+        case VK_ADD: input.key = KEY_MARK_MASK; return input;
+        case VK_SUBTRACT: input.key = KEY_UNMARK_MASK; return input;
         default: break;
     }
 
@@ -891,7 +892,7 @@ bool terminal_enter_ui(Terminal *terminal)
     }
 
     /* "\x1b=" is application keypad mode: it is the only way to tell grey
-     * plus and minus apart from the plain characters. */
+     * multiply, plus, and minus apart from the plain characters. */
     static const char enter_sequence[] =
         "\x1b[?1049h\x1b[?25l\x1b=\x1b[H\x1b]0;tinyfm — C23 two-panel file manager\x07";
     if (!write_all(enter_sequence, sizeof(enter_sequence) - 1)) {
@@ -1199,10 +1200,12 @@ static void read_escape_sequence(Input *input)
             input->key = KEY_F4;
         } else if (third == 'M') {
             input->key = KEY_ENTER;
+        } else if (third == 'j') {
+            input->key = KEY_INVERT_MARKS; /* grey * */
         } else if (third == 'k') {
-            input->key = KEY_MARK_ALL; /* grey + */
+            input->key = KEY_MARK_MASK; /* grey + */
         } else if (third == 'm') {
-            input->key = KEY_UNMARK_ALL; /* grey - */
+            input->key = KEY_UNMARK_MASK; /* grey - */
         } else {
             char typed = keypad_character(third);
             if (typed != '\0') {
@@ -1315,6 +1318,16 @@ static void read_escape_sequence(Input *input)
                 }
                 if (value == 'F') {
                     input->key = KEY_CTRL_END;
+                    return;
+                }
+                if (value == 'k') {
+                    input->key = KEY_MARK_MASK;
+                    input->ctrl = true;
+                    return;
+                }
+                if (value == 'm') {
+                    input->key = KEY_UNMARK_MASK;
+                    input->ctrl = true;
                     return;
                 }
             }

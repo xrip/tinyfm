@@ -395,7 +395,7 @@ static void test_overwrite_no_asks_again(const char *base)
     write_text_file(target_b, "OLD-B");
     fixture_load(&fixture);
 
-    panel_set_all_marked(&fixture.app.panels[0], true);
+    panel_set_mask_marked(&fixture.app.panels[0], "*", true);
     fixture_start_copy(&fixture, fixture.target_directory);
 
     check(fixture.app.dialog.kind == DIALOG_OVERWRITE, "the first clash asks");
@@ -427,7 +427,7 @@ static void test_overwrite_all(const char *base)
     write_text_file(target_b, "OLD-B");
     fixture_load(&fixture);
 
-    panel_set_all_marked(&fixture.app.panels[0], true);
+    panel_set_mask_marked(&fixture.app.panels[0], "*", true);
     fixture_start_copy(&fixture, fixture.target_directory);
     answer_overwrite(&fixture, 'A');
 
@@ -606,6 +606,88 @@ static void test_mark_skips_parent(const char *base)
     fixture_close(&fixture);
 }
 
+static bool panel_name_is_marked(const Panel *panel, const char *name)
+{
+    for (size_t index = 0; index < panel->entry_count; ++index) {
+        if (strcmp(panel->entries[index].name, name) == 0) {
+            return panel->entries[index].marked;
+        }
+    }
+    return false;
+}
+
+static void test_mark_keys_and_masks(const char *base)
+{
+    Fixture fixture;
+    char text_file[PATH_MAX];
+    char upper_text_file[PATH_MAX];
+    char binary_file[PATH_MAX];
+    char directory[PATH_MAX];
+
+    fixture_open(&fixture, base);
+    join(text_file, fixture.source_directory, "a.txt");
+    join(upper_text_file, fixture.source_directory, "c.TXT");
+    join(binary_file, fixture.source_directory, "b.bin");
+    join(directory, fixture.source_directory, "folder.txt");
+    write_text_file(text_file, "A");
+    write_text_file(upper_text_file, "C");
+    write_text_file(binary_file, "B");
+    make_dir(directory);
+    fixture_load(&fixture);
+
+    Input input = {.key = KEY_INVERT_MARKS};
+    handle_panel_key(&fixture.app, input);
+    check(panel_marked_count(&fixture.app.panels[0]) == 3,
+          "* inverts every file mark");
+    check(!panel_name_is_marked(&fixture.app.panels[0], "folder.txt"),
+          "* does not mark directories");
+    handle_panel_key(&fixture.app, input);
+    check(panel_marked_count(&fixture.app.panels[0]) == 0,
+          "a second * removes every file mark");
+
+    panel_select_name(&fixture.app.panels[0], "a.txt");
+    input.key = KEY_MARK_MASK;
+    input.ctrl = true;
+    handle_panel_key(&fixture.app, input);
+    check(panel_name_is_marked(&fixture.app.panels[0], "a.txt") &&
+          panel_name_is_marked(&fixture.app.panels[0], "c.TXT") &&
+          !panel_name_is_marked(&fixture.app.panels[0], "b.bin") &&
+          !panel_name_is_marked(&fixture.app.panels[0], "folder.txt"),
+          "Ctrl+ marks files with the current extension");
+
+    input.key = KEY_UNMARK_MASK;
+    handle_panel_key(&fixture.app, input);
+    check(panel_marked_count(&fixture.app.panels[0]) == 0,
+          "Ctrl- removes marks with the current extension");
+
+    input.key = KEY_MARK_MASK;
+    input.ctrl = false;
+    handle_panel_key(&fixture.app, input);
+    check(fixture.app.dialog.kind == DIALOG_MARK_MASK &&
+          strcmp(fixture.app.dialog.text, "*.*") == 0,
+          "+ opens the mark mask dialog with *.*");
+    snprintf(fixture.app.dialog.text, sizeof(fixture.app.dialog.text), "*.TXT");
+    input.key = KEY_ENTER;
+    handle_dialog_key(&fixture.app, input);
+    check(panel_name_is_marked(&fixture.app.panels[0], "a.txt") &&
+          !panel_name_is_marked(&fixture.app.panels[0], "b.bin") &&
+          !panel_name_is_marked(&fixture.app.panels[0], "folder.txt"),
+          "+ marks the case-insensitive mask");
+
+    input.key = KEY_UNMARK_MASK;
+    handle_panel_key(&fixture.app, input);
+    check(fixture.app.dialog.kind == DIALOG_UNMARK_MASK &&
+          strcmp(fixture.app.dialog.text, "*.*") == 0,
+          "- opens the unmark mask dialog with *.*");
+    snprintf(fixture.app.dialog.text, sizeof(fixture.app.dialog.text), "*.txt");
+    input.key = KEY_ENTER;
+    handle_dialog_key(&fixture.app, input);
+    check(panel_marked_count(&fixture.app.panels[0]) == 0,
+          "- removes marks matching the mask");
+
+    fixture_close(&fixture);
+}
+
 static void test_marked_delete(const char *base)
 {
     Fixture fixture;
@@ -665,6 +747,7 @@ int main(int argument_count, char **arguments)
     test_marked_colours();
     test_marked_summary(base);
     test_mark_skips_parent(base);
+    test_mark_keys_and_masks(base);
     test_marked_delete(base);
 #endif
 
