@@ -1299,11 +1299,11 @@ static void read_escape_sequence(Input *input)
                     input->key = KEY_CTRL_F4;
                     return;
                 }
-                if (value == 'H' || value == 'h') {
+                if (value == 'H') {
                     input->key = KEY_CTRL_HOME;
                     return;
                 }
-                if (value == 'F' || value == 'f') {
+                if (value == 'F') {
                     input->key = KEY_CTRL_END;
                     return;
                 }
