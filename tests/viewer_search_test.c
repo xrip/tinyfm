@@ -77,6 +77,36 @@ static void check_not_found(const char *path)
     viewer_close(&viewer);
 }
 
+static void check_wrap_reaches_file_end(const char *path)
+{
+    char text[2405];
+    memcpy(text, "head\n", 5);
+    memset(text + 5, 'x', sizeof(text) - 5u);
+
+    FILE *file = fopen(path, "wb");
+    check(file != NULL, "make wrapped viewer file");
+    if (file == NULL) {
+        return;
+    }
+    check(fwrite(text, 1, sizeof(text), file) == sizeof(text), "write wrapped viewer file");
+    fclose(file);
+
+    Viewer viewer = {0};
+    check(viewer_open(&viewer, path, false), "open wrapped viewer file");
+    send(&viewer, KEY_F2);
+    send(&viewer, KEY_END);
+    check(viewer.top_offset == 5 && viewer.left_column == 560,
+          "End shows the final wrapped row at the screen bottom");
+
+    send(&viewer, KEY_HOME);
+    for (int row = 0; row < 8; ++row) {
+        send(&viewer, KEY_DOWN);
+    }
+    check(viewer.top_offset == 5 && viewer.left_column == 560,
+          "Down reaches the final wrapped screen position");
+    viewer_close(&viewer);
+}
+
 #if TINYFM_EDITOR
 static void check_search_commits_current_line(const char *path)
 {
@@ -111,6 +141,7 @@ int main(int argument_count, char **arguments)
 
     check_streaming_search(path);
     check_not_found(path);
+    check_wrap_reaches_file_end(path);
 #if TINYFM_EDITOR
     check_search_commits_current_line(path);
 #endif

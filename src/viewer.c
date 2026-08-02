@@ -168,6 +168,9 @@ static uint64_t viewer_previous_line_start(Viewer *viewer, uint64_t offset)
         return 0;
     }
     if (b == '\n') {
+        if (cursor == 0) {
+            return 0;
+        }
         --cursor;
     }
     while (cursor > 0) {
@@ -248,38 +251,6 @@ static void viewer_clamp_top(Viewer *viewer, int rows)
     if (viewer->top_offset > max_top) {
         viewer->top_offset = max_top;
     }
-}
-
-/* Byte offset of the start of the last visible line on the current screen.
- * FAR Manager bases the viewer percentage on this position, so the indicator
- * tracks how far through the file the visible content has reached. */
-static uint64_t viewer_screen_bottom(Viewer *viewer, int rows)
-{
-    int limit = viewer_content_rows(rows);
-    uint64_t offset = viewer->top_offset;
-    for (int step = 1; step < limit; ++step) {
-        if (offset >= viewer->file_size) {
-            break;
-        }
-        uint64_t next = viewer_next_line_start(viewer, offset);
-        if (next <= offset) {
-            break;
-        }
-        offset = next;
-    }
-    return offset;
-}
-
-static int viewer_percent(Viewer *viewer, int rows)
-{
-    if (viewer->file_size == 0) {
-        return 100;
-    }
-    uint64_t bottom = viewer_screen_bottom(viewer, rows);
-    if (bottom >= viewer->file_size) {
-        return 100;
-    }
-    return (int)((bottom * 100u) / viewer->file_size);
 }
 
 static uint32_t viewer_next_codepoint(Viewer *viewer, uint64_t *offset, bool *end_of_line)
@@ -1516,6 +1487,149 @@ static LineReader viewer_line_reader(Viewer *viewer, uint64_t line_start)
     return line_from_offset(viewer, line_start);
 }
 
+typedef struct {
+    uint64_t line;
+    size_t column;
+} ViewerPosition;
+
+static bool viewer_positions_equal(ViewerPosition left, ViewerPosition right)
+{
+    return left.line == right.line && left.column == right.column;
+}
+
+static bool viewer_position_before(ViewerPosition left, ViewerPosition right)
+{
+    return left.line < right.line || (left.line == right.line && left.column < right.column);
+}
+
+static ViewerPosition viewer_next_wrapped_row(Viewer *viewer,
+                                               ViewerPosition position,
+                                               int columns)
+{
+    size_t width = line_display_width(viewer_line_reader(viewer, position.line));
+    size_t step = columns > 0 ? (size_t)columns : 1u;
+    if (position.column < width && width - position.column > step) {
+        position.column += step;
+        return position;
+    }
+
+    uint64_t last_line = viewer_last_line_start(viewer);
+    if (position.line >= last_line) {
+        return position;
+    }
+    uint64_t next = viewer_next_line_start(viewer, position.line);
+    if (next > position.line) {
+        position.line = next;
+        position.column = 0;
+    }
+    return position;
+}
+
+static ViewerPosition viewer_previous_wrapped_row(Viewer *viewer,
+                                                   ViewerPosition position,
+                                                   int columns)
+{
+    size_t step = columns > 0 ? (size_t)columns : 1u;
+    if (position.column >= step) {
+        position.column -= step;
+        return position;
+    }
+    if (position.line == 0) {
+        return position;
+    }
+
+    position.line = viewer_previous_line_start(viewer, position.line);
+    size_t width = line_display_width(viewer_line_reader(viewer, position.line));
+    position.column = width > 0 ? (width - 1u) / step * step : 0;
+    return position;
+}
+
+static ViewerPosition viewer_last_wrapped_row(Viewer *viewer, int columns)
+{
+    ViewerPosition position = {.line = viewer_last_line_start(viewer)};
+    size_t width = line_display_width(viewer_line_reader(viewer, position.line));
+    size_t step = columns > 0 ? (size_t)columns : 1u;
+    position.column = width > 0 ? (width - 1u) / step * step : 0;
+    return position;
+}
+
+static ViewerPosition viewer_last_wrapped_top(Viewer *viewer, int columns, int rows)
+{
+    ViewerPosition position = viewer_last_wrapped_row(viewer, columns);
+    int limit = viewer_content_rows(rows);
+    for (int row = 1; row < limit; ++row) {
+        ViewerPosition previous = viewer_previous_wrapped_row(viewer, position, columns);
+        if (viewer_positions_equal(previous, position)) {
+            break;
+        }
+        position = previous;
+    }
+    return position;
+}
+
+static uint64_t viewer_byte_at_column(Viewer *viewer, uint64_t line_start, size_t column)
+{
+    LineReader reader = viewer_line_reader(viewer, line_start);
+    size_t visual = 0;
+    while (visual < column) {
+        bool end_of_line = false;
+        uint32_t codepoint = line_reader_next(&reader, &end_of_line);
+        if (end_of_line) {
+            break;
+        }
+        if (codepoint == '\t') {
+            visual = (visual + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
+        } else {
+            visual += line_codepoint_width(codepoint);
+        }
+    }
+    return reader.viewer != NULL
+             ? reader.offset
+             : line_start + (uint64_t)reader.index;
+}
+
+/* The percentage follows the last visible display row, including wrapped rows. */
+static uint64_t viewer_screen_bottom(Viewer *viewer, int columns, int rows)
+{
+    int limit = viewer_content_rows(rows);
+    if (!viewer->wrap) {
+        uint64_t offset = viewer->top_offset;
+        for (int row = 1; row < limit; ++row) {
+            uint64_t next = viewer_next_line_start(viewer, offset);
+            if (next <= offset) {
+                break;
+            }
+            offset = next;
+        }
+        return offset >= viewer_last_line_start(viewer) ? viewer->file_size : offset;
+    }
+
+    ViewerPosition position = {
+        .line = viewer->top_offset,
+        .column = viewer->left_column
+    };
+    for (int row = 1; row < limit; ++row) {
+        ViewerPosition next = viewer_next_wrapped_row(viewer, position, columns);
+        if (viewer_positions_equal(next, position)) {
+            return viewer->file_size;
+        }
+        position = next;
+    }
+    if (viewer_positions_equal(viewer_next_wrapped_row(viewer, position, columns), position)) {
+        return viewer->file_size;
+    }
+    return viewer_byte_at_column(viewer, position.line, position.column);
+}
+
+static int viewer_percent(Viewer *viewer, int columns, int rows)
+{
+    if (viewer->file_size == 0) {
+        return 100;
+    }
+    uint64_t bottom = viewer_screen_bottom(viewer, columns, rows);
+    return bottom >= viewer->file_size ? 100 : (int)((bottom * 100u) / viewer->file_size);
+}
+
 /* Note where the edit cursor lands while its line is drawn. */
 static void viewer_track_cursor(const Viewer *viewer,
                                 uint64_t line_start,
@@ -1551,7 +1665,7 @@ static void draw_viewer_status(Screen *screen, Viewer *viewer, int columns, int 
     format_clock(clock, sizeof(clock));
 
     char percent_text[8];
-    snprintf(percent_text, sizeof(percent_text), "%d%%", viewer_percent(viewer, rows));
+    snprintf(percent_text, sizeof(percent_text), "%d%%", viewer_percent(viewer, columns, rows));
 
     char status[STATUS_CAPACITY];
 #if TINYFM_EDITOR
@@ -1871,9 +1985,59 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
     return terminal_present(terminal, screen, scratch);
 }
 
-/* Viewer-mode navigation: scroll the viewport, no cursor. */
-static void viewer_scroll(Viewer *viewer, Key key, int rows)
+static void viewer_scroll_wrapped(Viewer *viewer, Key key, int columns, int rows)
 {
+    ViewerPosition position = {
+        .line = viewer->top_offset,
+        .column = viewer->left_column
+    };
+    ViewerPosition last_top = viewer_last_wrapped_top(viewer, columns, rows);
+    int count = 1;
+    if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
+        count = viewer_content_rows(rows);
+    }
+
+    switch (key) {
+        case KEY_UP:
+        case KEY_PAGE_UP:
+            for (int row = 0; row < count; ++row) {
+                ViewerPosition previous = viewer_previous_wrapped_row(viewer, position, columns);
+                if (viewer_positions_equal(previous, position)) {
+                    break;
+                }
+                position = previous;
+            }
+            break;
+        case KEY_DOWN:
+        case KEY_PAGE_DOWN:
+            for (int row = 0; row < count && viewer_position_before(position, last_top); ++row) {
+                ViewerPosition next = viewer_next_wrapped_row(viewer, position, columns);
+                position = viewer_position_before(last_top, next) ? last_top : next;
+            }
+            break;
+        case KEY_HOME:
+        case KEY_CTRL_HOME:
+            position = (ViewerPosition){0};
+            break;
+        case KEY_END:
+        case KEY_CTRL_END:
+            position = last_top;
+            break;
+        default:
+            break;
+    }
+    viewer->top_offset = position.line;
+    viewer->left_column = position.column;
+}
+
+/* Viewer-mode navigation: scroll the viewport, no cursor. */
+static void viewer_scroll(Viewer *viewer, Key key, int columns, int rows)
+{
+    if (viewer->wrap) {
+        viewer_scroll_wrapped(viewer, key, columns, rows);
+        return;
+    }
+
     size_t content_rows = (size_t)viewer_content_rows(rows);
     uint64_t max_top = viewer_last_screen_top(viewer, rows);
 
@@ -1890,14 +2054,12 @@ static void viewer_scroll(Viewer *viewer, Key key, int rows)
             }
             break;
         case KEY_LEFT:
-            if (!viewer->wrap && viewer->left_column > 0) {
+            if (viewer->left_column > 0) {
                 --viewer->left_column;
             }
             break;
         case KEY_RIGHT:
-            if (!viewer->wrap) {
-                ++viewer->left_column;
-            }
+            ++viewer->left_column;
             break;
         case KEY_PAGE_UP:
             for (size_t index = 0; index < content_rows; ++index) {
@@ -1932,9 +2094,6 @@ static void viewer_scroll(Viewer *viewer, Key key, int rows)
         default:
             break;
     }
-    if (viewer->wrap) {
-        viewer->left_column = 0;
-    }
     viewer_clamp_top(viewer, rows);
 }
 
@@ -1965,7 +2124,7 @@ ViewerAction viewer_handle_key(Viewer *viewer, Input input, int columns, int row
         case KEY_PAGE_DOWN:
         case KEY_CTRL_HOME:
         case KEY_CTRL_END:
-            viewer_scroll(viewer, input.key, rows);
+            viewer_scroll(viewer, input.key, columns, rows);
             break;
         case KEY_F2:
             viewer->wrap = !viewer->wrap;
