@@ -131,7 +131,9 @@ typedef enum {
     DIALOG_QUIT,
     DIALOG_CHANGE_DRIVE,
     DIALOG_FAST_FIND,
+#if TINYFM_EDITOR
     DIALOG_EDITOR_SAVE
+#endif
 } DialogKind;
 
 typedef struct {
@@ -141,6 +143,9 @@ typedef struct {
     char roots[ROOT_CAPACITY][ROOT_PATH_CAPACITY];
     int root_count;
     int selected;
+#if TINYFM_EDITOR
+    bool quit_after_save; /* Ctrl+C in the editor: end the program once answered */
+#endif
 } Dialog;
 
 /* A copy or move in progress. It pauses whenever an overwrite needs an answer,
@@ -1845,14 +1850,14 @@ static void draw_clock(Screen *screen, int columns)
 {
     char clock[8];
     format_clock(clock, sizeof(clock));
-    int clock_width = utf8_width(clock) + 2;
+    int clock_width = utf8_width(clock)+1;
     if (clock_width > columns) {
         return;
     }
 
     int clock_x = columns - clock_width;
-    screen_fill_rect(screen, clock_x, 0, clock_width, 1, ' ', STYLE_SELECTED);
-    screen_draw_text(screen, clock_x + 1, 0, clock, clock_width - 2, STYLE_SELECTED);
+    // screen_fill_rect(screen, clock_x, 0, clock_width, 1, ' ', STYLE_SELECTED);
+    screen_draw_text(screen, clock_x + 1, 0, clock, clock_width, STYLE_SELECTED);
 }
 
 static int dialog_width_for(int columns)
@@ -2071,11 +2076,13 @@ static void draw_dialog(Screen *screen,
             prompt = "Do you want to quit tinyfm?";
             hint = "Enter - Quit   Esc - Cancel";
             break;
+#if TINYFM_EDITOR
         case DIALOG_EDITOR_SAVE:
             title = "Save";
             prompt = "Save changes?";
             hint = "Enter - Save   N - No   Esc - Cancel";
             break;
+#endif
         default:
             return;
     }
@@ -2555,10 +2562,12 @@ static void view_selected_file(App *app, Panel *panel)
     open_selected_file(app, panel, false);
 }
 
+#if TINYFM_EDITOR
 static void edit_selected_file(App *app, Panel *panel)
 {
     open_selected_file(app, panel, true);
 }
+#endif
 
 
 #if TINYFM_SHELL_SUPPORT
@@ -2923,7 +2932,26 @@ static void dialog_open(App *app, DialogKind kind)
     app->dialog.text[0] = '\0';
     app->dialog.root_count = 0;
     app->dialog.selected = 0;
+#if TINYFM_EDITOR
+    app->dialog.quit_after_save = false;
+#endif
 }
+
+#if TINYFM_EDITOR
+/* Leave the editor once the save prompt has been answered. Both panels are
+ * refreshed because the edited file may have changed size. */
+static void editor_finish(App *app)
+{
+    bool quit = app->dialog.quit_after_save;
+    viewer_close(&app->viewer);
+    dialog_close(app);
+    refresh_panel(&app->panels[0]);
+    refresh_panel(&app->panels[1]);
+    if (quit) {
+        app->running = false;
+    }
+}
+#endif
 
 static void dialog_open_delete(App *app, Panel *panel)
 {
@@ -3580,15 +3608,13 @@ static void handle_dialog_key(App *app, Input input)
                     dialog_close(app);
                     app->running = false;
                     break;
+#if TINYFM_EDITOR
                 case DIALOG_EDITOR_SAVE:
-                    if (viewer_commit_line(&app->viewer) &&
-                        viewer_save(&app->viewer)) {
-                        viewer_close(&app->viewer);
-                        dialog_close(app);
-                        refresh_panel(&app->panels[0]);
-                        refresh_panel(&app->panels[1]);
+                    if (viewer_commit_line(&app->viewer) && viewer_save(&app->viewer)) {
+                        editor_finish(app);
                     }
                     break;
+#endif
                 default:
                     break;
             }
@@ -3601,14 +3627,13 @@ static void handle_dialog_key(App *app, Input input)
             break;
 
         case KEY_CHAR:
+#if TINYFM_EDITOR
             if (app->dialog.kind == DIALOG_EDITOR_SAVE &&
                 (input.character == 'n' || input.character == 'N')) {
-                viewer_close(&app->viewer);
-                dialog_close(app);
-                refresh_panel(&app->panels[0]);
-                refresh_panel(&app->panels[1]);
+                editor_finish(app); /* drop the changes */
                 break;
             }
+#endif
             if (dialog_takes_text(app->dialog.kind)) {
                 text_append_char(app->dialog.text, DIALOG_TEXT_CAPACITY, input.character);
             }
@@ -3619,9 +3644,17 @@ static void handle_dialog_key(App *app, Input input)
             if (app->dialog.kind == DIALOG_QUIT) {
                 dialog_close(app);
                 app->running = false;
-            } else {
-                dialog_open(app, DIALOG_QUIT);
+                break;
             }
+#if TINYFM_EDITOR
+            if (app->dialog.kind == DIALOG_EDITOR_SAVE) {
+                /* The editor loop only draws this one dialog, so a quit
+                 * prompt on top of it would be invisible. Take it as Cancel. */
+                dialog_close(app);
+                break;
+            }
+#endif
+            dialog_open(app, DIALOG_QUIT);
             break;
 
         default:
@@ -3714,10 +3747,15 @@ static void handle_panel_key(App *app, Input input)
             break;
 
         case KEY_F4:
+#if TINYFM_EDITOR
             edit_selected_file(app, active);
+#else
+            panel_set_status(active, "No editor in this build");
+#endif
             break;
 
-        case KEY_DELETE:
+        case KEY_DELETE: /* FAR deletes with Del as well as F8 */
+            dialog_open_delete(app, active);
             break;
 
         case KEY_CTRL_HOME:
@@ -3957,6 +3995,7 @@ int tinyfm_run(int argument_count,
                 draw_failed = true;
                 break;
             }
+#if TINYFM_EDITOR
             if (app->dialog.kind == DIALOG_EDITOR_SAVE) {
                 int columns = 0;
                 int rows = 0;
@@ -3972,20 +4011,26 @@ int tinyfm_run(int argument_count,
                     break;
                 }
             }
+#endif
             Input input = terminal_read_input(CLOCK_UPDATE_MS);
             if (input.key == KEY_NONE) {
                 continue;
             }
+#if TINYFM_EDITOR
             if (app->dialog.kind == DIALOG_EDITOR_SAVE) {
                 handle_dialog_key(app, input);
                 continue;
             }
+#endif
             int columns = 0;
             int rows = 0;
             terminal_get_size(&app->terminal, &columns, &rows);
             ViewerAction action = viewer_handle_key(&app->viewer, input, columns, rows);
-            if (action == VIEWER_ASK_SAVE) {
+            if (action == VIEWER_ASK_SAVE || action == VIEWER_ASK_SAVE_QUIT) {
+#if TINYFM_EDITOR
                 dialog_open(app, DIALOG_EDITOR_SAVE);
+                app->dialog.quit_after_save = action == VIEWER_ASK_SAVE_QUIT;
+#endif
             } else if (action == VIEWER_CLOSE) {
                 refresh_panel(&app->panels[0]);
                 refresh_panel(&app->panels[1]);

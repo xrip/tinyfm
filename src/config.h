@@ -7,6 +7,14 @@
 #define TINYFM_EMBEDDED_PROFILE 1
 #endif
 
+/* The line editor holds the whole file in RAM, which does not fit the
+ * embedded RAM contract, so it is built only in the desktop profile. */
+#if TINYFM_EMBEDDED_PROFILE
+#define TINYFM_EDITOR 0
+#else
+#define TINYFM_EDITOR 1
+#endif
+
 #if TINYFM_EMBEDDED_PROFILE
 /* Long paths cost RAM in every panel and operation. */
 #if !defined(PATH_MAX) || PATH_MAX > 192
@@ -27,7 +35,6 @@
 #define COPY_BUFFER_BYTES 256u
 #define COPY_MAX_DEPTH 12u
 #define VIEWER_WINDOW_BYTES 512u
-#define EDIT_LINE_BYTES 256u
 #else
 /* Force one path width in every translation unit. Windows headers set
  * PATH_MAX to 260 before config.h is included, so a plain #ifndef would

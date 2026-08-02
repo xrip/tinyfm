@@ -13,7 +13,8 @@ typedef enum {
     VIEWER_STAY = 0,
     VIEWER_CLOSE,
     VIEWER_QUIT,
-    VIEWER_ASK_SAVE
+    VIEWER_ASK_SAVE,     /* ask about unsaved changes, then leave the editor */
+    VIEWER_ASK_SAVE_QUIT /* the same, and end the program after that */
 } ViewerAction;
 
 typedef struct {
@@ -27,11 +28,17 @@ typedef struct {
     char path[PATH_MAX];
     bool open;
     bool wrap;
-    bool crlf;
 
+#if TINYFM_EDITOR
+    /* Editor state. The whole file is read into edit_buf when editing
+     * starts, every change stays there, and the disk is written only on an
+     * explicit save. The line under the cursor lives in `line` until the
+     * cursor leaves it, when it is written back into edit_buf. */
     bool editing;
     bool overwrite;
-    bool dirty;
+    bool crlf;
+    bool dirty;      /* `line` differs from edit_buf */
+    bool file_dirty; /* edit_buf differs from the file on disk */
     bool line_readonly;
     bool line_loaded;
     uint64_t line_start;
@@ -39,17 +46,12 @@ typedef struct {
     size_t line_length;
     size_t cursor_byte;
     size_t preferred_col;
-    int cursor_row;
-    int cursor_x;
     char line[EDIT_LINE_BYTES];
     char status[STATUS_CAPACITY];
-
-    /* Editor-only: entire file loaded into memory. Disk is touched only
-     * on explicit save (F2 or save dialog). Disabled in embedded profile. */
     char *edit_buf;
     size_t edit_len;
     size_t edit_cap;
-    bool file_dirty;
+#endif
 } Viewer;
 
 void viewer_close(Viewer *viewer);
@@ -59,10 +61,11 @@ bool viewer_draw(Viewer *viewer,
                  Screen *screen,
                  Scratch *scratch);
 ViewerAction viewer_handle_key(Viewer *viewer, Input input, int columns, int rows);
+bool viewer_is_editing(const Viewer *viewer);
+
+#if TINYFM_EDITOR
 bool viewer_commit_line(Viewer *viewer);
 bool viewer_save(Viewer *viewer);
-void viewer_drop_line(Viewer *viewer);
-bool viewer_is_editing(const Viewer *viewer);
-bool viewer_is_dirty(const Viewer *viewer);
+#endif
 
 #endif

@@ -176,6 +176,26 @@ if(TINYFM_BUILD_TESTS)
     add_test(NAME copy_move_delete
              COMMAND copy_test "${CMAKE_CURRENT_BINARY_DIR}")
 
+    # The line editor is desktop-only, so its checks are too.
+    if(NOT TINYFM_EMBEDDED_PROFILE)
+        set(_editor_test_sources
+            tests/editor_test.c
+            src/viewer.c
+            src/terminal.c
+            src/scratch.c
+            src/textui.c
+            src/fileio.c
+        )
+        if(TINYFM_DOS_FRAMEBUFFER)
+            list(APPEND _editor_test_sources src/dosfb.c)
+        endif()
+        add_executable(editor_test ${_editor_test_sources})
+        target_include_directories(editor_test PRIVATE src)
+        tinyfm_apply_core_settings(editor_test)
+        add_test(NAME editor_line_edits
+                 COMMAND editor_test "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+
     if(TINYFM_ZIP_SUPPORT)
         file(ARCHIVE_CREATE
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/zip-test.zip"

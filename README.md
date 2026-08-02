@@ -4,8 +4,8 @@ Two-panel GNU C23 file manager with two build profiles.
 
 | Profile | Display | Memory and features |
 |---|---|---|
-| `embedded` | Fixed 80x30 DOS framebuffer | 32 KiB contract, fixed panel stores, streaming viewer/editor, optional ZIP, no shell by default |
-| `desktop` | Full terminal window | Dynamic panels and screen grids, 4 KiB paths, streaming viewer/editor, ZIP and shell on by default |
+| `embedded` | Fixed 80x30 DOS framebuffer | 32 KiB contract, fixed panel stores, streaming viewer, no editor, optional ZIP, no shell by default |
+| `desktop` | Full terminal window | Dynamic panels and screen grids, 4 KiB paths, streaming viewer, in-memory editor, ZIP and shell on by default |
 
 The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outside the 32 KiB contract.
 
@@ -15,7 +15,7 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 - Navigation and FAR Default Highlighting by type
 - ZIP folders and host shell support (off by default in embedded, on in desktop)
 - F3 streaming viewer (any size; wrap with F2). Keeps a small window over the open file, not the whole file in RAM
-- F4 line editor on the same streaming base. One dirty line in RAM; leave the line or press F2 to rewrite through a temp file. Needs free disk for a second copy of the file
+- F4 line editor, desktop only. It reads the whole file into RAM, so it does not fit the embedded RAM contract. Changes stay in memory until F2 saves them through a temp file, which needs free disk for a second copy of the file
 - F5 copy / F6 move between panels, Shift+F6 rename, F7 make folder, F8 delete
 - Folders are copied and moved whole, one file at a time
 - Mark entries with `Insert`; mark all with grey `+`, clear with grey `-` (desktop)
@@ -146,9 +146,11 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | Backspace | Parent directory |
 | Esc | Close a dialog |
 | F3 | View file (any size; streams from disk) |
-| F4 | Edit file (one line at a time; F2 saves the line) |
-| F2 | Viewer: wrap on/off; Editor: save current line |
-| Del | Editor: delete character under the cursor |
+| F4 | Desktop: edit file. Also switches the open viewer into the editor |
+| F2 | Viewer: wrap on/off; Editor: save the file |
+| Del | Panel: delete, same as F8. Editor: delete the character under the cursor |
+| Ins | Editor: switch between Ins and Ovr |
+| Ctrl+Home / Ctrl+End | Start / end of the file in the viewer and editor |
 | F5 / F6 | Copy / move to the other panel (desktop can edit the target) |
 | Shift+F6 | Rename the entry in place |
 | Insert | Desktop: mark / unmark the entry, then step down |
