@@ -182,6 +182,26 @@ if(TINYFM_BUILD_TESTS)
     add_test(NAME copy_move_delete
              COMMAND copy_test "${CMAKE_CURRENT_BINARY_DIR}")
 
+    set(_viewer_search_test_sources
+        tests/viewer_search_test.c
+        src/viewer.c
+        src/terminal.c
+        src/scratch.c
+        src/textui.c
+        src/fileio.c
+    )
+    if(TINYFM_DOS_FRAMEBUFFER)
+        list(APPEND _viewer_search_test_sources src/dosfb.c)
+    endif()
+    if(NOT TINYFM_EMBEDDED_PROFILE)
+        list(APPEND _viewer_search_test_sources src/syntax.c)
+    endif()
+    add_executable(viewer_search_test ${_viewer_search_test_sources})
+    target_include_directories(viewer_search_test PRIVATE src)
+    tinyfm_apply_core_settings(viewer_search_test)
+    add_test(NAME viewer_editor_search
+             COMMAND viewer_search_test "${CMAKE_CURRENT_BINARY_DIR}")
+
     # The line editor is desktop-only, so its checks are too.
     if(NOT TINYFM_EMBEDDED_PROFILE)
         set(_editor_test_sources

@@ -16,6 +16,7 @@ The embedded framebuffer is 4,800 bytes (CP437 byte plus color byte) and is outs
 - ZIP folders and host shell support (off by default in embedded, on in desktop)
 - F3 streaming viewer (any size; wrap with F2). Keeps a small window over the open file, not the whole file in RAM
 - F4 line editor, desktop only. It reads the whole file into RAM, so it does not fit the embedded RAM contract. Changes stay in memory until F2 saves them through a temp file, which needs free disk for a second copy of the file
+- FAR-like text search in the viewer and editor: F7 finds without case matching, Shift+F7 finds the next match
 - Stateful F4 syntax color for C/C++, Python, shell, JSON, HTML/XML, and INI, with small generic code rules for other text files. It scans each physical line as it is drawn and keeps 16 recent line states without a full-file color map
 - F5 copy / F6 move between panels, Shift+F6 rename, F7 make folder, F8 delete
 - Folders are copied and moved whole, one file at a time
@@ -149,6 +150,7 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | F3 | View file (any size; streams from disk) |
 | F4 | Desktop: edit file. Also switches the open viewer into the editor |
 | F2 | Viewer: wrap on/off; Editor: save the file |
+| F7 / Shift+F7 | Viewer and editor: search / find next; search wraps at the file end |
 | Del | Panel: delete, same as F8. Editor: delete the character under the cursor |
 | Ins | Editor: switch between Ins and Ovr |
 | Ctrl+Home / Ctrl+End | Start / end of the file in the viewer and editor |
@@ -156,7 +158,7 @@ Without Ninja, use `-G "Unix Makefiles"` and omit `CMAKE_MAKE_PROGRAM`.
 | Shift+F6 | Rename the entry in place |
 | Insert | Desktop: mark / unmark the entry, then step down |
 | grey `+` / grey `-` | Desktop: mark / unmark all entries |
-| F7 / F8 | Make folder / delete |
+| F7 / F8 | Panel: make folder / delete |
 | F10 / Q / Ctrl+C | Quit |
 | Ctrl+F3…F7 | Sort (name, ext, time, size, unsorted) |
 | Ctrl+F8 / Ctrl+F9 | Desktop: sort by creation / access time |

@@ -85,6 +85,63 @@ static int viewer_byte_at(Viewer *viewer, uint64_t offset)
     return (unsigned char)viewer->window[offset - viewer->window_offset];
 }
 
+static unsigned char search_fold(int byte)
+{
+    unsigned char value = (unsigned char)byte;
+    return value >= 'A' && value <= 'Z' ? (unsigned char)(value + ('a' - 'A')) : value;
+}
+
+static bool viewer_match_at(Viewer *viewer, uint64_t offset, size_t pattern_length)
+{
+    if (pattern_length > viewer->file_size - offset) {
+        return false;
+    }
+    for (size_t index = 0; index < pattern_length; ++index) {
+        int byte = viewer_byte_at(viewer, offset + (uint64_t)index);
+        if (byte < 0 || search_fold(byte) !=
+                            search_fold((unsigned char)viewer->search_pattern[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A direct scan needs no table or second buffer and can cross viewer windows. */
+static bool viewer_find_range(Viewer *viewer,
+                              uint64_t begin,
+                              uint64_t end,
+                              size_t pattern_length,
+                              uint64_t *match)
+{
+    for (uint64_t offset = begin; offset < end; ++offset) {
+        if (viewer_match_at(viewer, offset, pattern_length)) {
+            *match = offset;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool viewer_search_from(Viewer *viewer, uint64_t start, uint64_t *match)
+{
+    size_t pattern_length = strlen(viewer->search_pattern);
+    if (pattern_length == 0 || viewer->file_size == 0) {
+        return false;
+    }
+    if (start > viewer->file_size) {
+        start = viewer->file_size;
+    }
+    return viewer_find_range(viewer, start, viewer->file_size, pattern_length, match) ||
+           (start > 0 && viewer_find_range(viewer, 0, start, pattern_length, match));
+}
+
+static bool viewer_match_byte(const Viewer *viewer, uint64_t offset)
+{
+    size_t length = strlen(viewer->search_pattern);
+    return viewer->match_valid && offset >= viewer->match_offset &&
+           offset - viewer->match_offset < length;
+}
+
 static uint64_t viewer_next_line_start(Viewer *viewer, uint64_t offset)
 {
     while (offset < viewer->file_size) {
@@ -385,9 +442,30 @@ static size_t line_display_width(LineReader reader)
     }
 }
 
+static size_t viewer_column_at(Viewer *viewer, uint64_t line_start, uint64_t target)
+{
+    LineReader reader = line_from_offset(viewer, line_start);
+    size_t width = 0;
+    while (reader.offset < target) {
+        bool end_of_line = false;
+        uint32_t codepoint = line_reader_next(&reader, &end_of_line);
+        if (end_of_line) {
+            break;
+        }
+        if (codepoint == '\t') {
+            width = (width + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
+        } else {
+            width += line_codepoint_width(codepoint);
+        }
+    }
+    return width;
+}
+
 static void draw_viewer_line(Screen *screen,
                              int row,
                              int columns,
+                             Viewer *viewer,
+                             uint64_t line_start,
                              LineReader reader,
                              size_t left_column)
 {
@@ -396,6 +474,9 @@ static void draw_viewer_line(Screen *screen,
     size_t visual_column = 0;
     int x = 0;
     while (x < columns) {
+        uint64_t byte_offset = reader.viewer != NULL
+                                 ? reader.offset
+                                 : line_start + (uint64_t)reader.index;
         bool end_of_line = false;
         uint32_t codepoint = line_reader_next(&reader, &end_of_line);
         if (end_of_line) {
@@ -403,10 +484,11 @@ static void draw_viewer_line(Screen *screen,
         }
 
         if (codepoint == '\t') {
+            Style style = viewer_match_byte(viewer, byte_offset) ? STYLE_SELECTED : STYLE_PANEL;
             size_t tab_stop = (visual_column + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
             while (visual_column < tab_stop && x < columns) {
                 if (visual_column >= left_column) {
-                    screen_put_codepoint(screen, x++, row, ' ', STYLE_PANEL);
+                    screen_put_codepoint(screen, x++, row, ' ', style);
                 }
                 ++visual_column;
             }
@@ -422,11 +504,14 @@ static void draw_viewer_line(Screen *screen,
         if (x + width > columns) {
             return;
         }
-        screen_put_codepoint(screen, x, row, codepoint, STYLE_PANEL);
+        Style style = viewer_match_byte(viewer, byte_offset) ? STYLE_SELECTED : STYLE_PANEL;
+        screen_put_codepoint(screen, x, row, codepoint, style);
         x += width;
         visual_column += (size_t)width;
     }
 }
+
+static void viewer_find_next(Viewer *viewer, bool repeat, int columns, int rows);
 
 #if TINYFM_EDITOR
 
@@ -789,6 +874,7 @@ static bool viewer_insert_bytes(Viewer *viewer, const char *bytes, size_t count)
     memcpy(viewer->line + viewer->cursor_byte, bytes, count);
     viewer->cursor_byte += count;
     viewer->dirty = true;
+    viewer->match_valid = false;
     syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
     viewer_set_status(viewer, "");
     return true;
@@ -807,6 +893,7 @@ static void viewer_delete_backward(Viewer *viewer)
     viewer->line_length -= remove;
     viewer->cursor_byte = previous;
     viewer->dirty = true;
+    viewer->match_valid = false;
     syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
 }
 
@@ -822,6 +909,7 @@ static void viewer_delete_forward(Viewer *viewer)
             viewer->line_length - next);
     viewer->line_length -= remove;
     viewer->dirty = true;
+    viewer->match_valid = false;
     syntax_highlighter_invalidate_after(&viewer->syntax, viewer->line_start);
 }
 
@@ -868,6 +956,7 @@ static bool viewer_split_line(Viewer *viewer, int rows)
 
     viewer->file_dirty = true;
     viewer->dirty = false;
+    viewer->match_valid = false;
     viewer_load_line_at(viewer, right_start);
     viewer->cursor_byte = 0;
     if (viewer->top_offset > right_start) {
@@ -925,6 +1014,7 @@ static bool viewer_join_previous_line(Viewer *viewer, int rows)
 
     viewer->file_dirty = true;
     viewer->dirty = false;
+    viewer->match_valid = false;
     if (viewer->top_offset > previous_start) {
         viewer->top_offset = previous_start;
     }
@@ -1036,6 +1126,8 @@ static bool key_leaves_line(Key key)
         case KEY_PAGE_DOWN:
         case KEY_CTRL_HOME:
         case KEY_CTRL_END:
+        case KEY_F7:
+        case KEY_SHIFT_F7:
             return true;
         default:
             return false;
@@ -1133,6 +1225,13 @@ static ViewerAction viewer_handle_edit_key(Viewer *viewer, Input input, int colu
                 (void)viewer_save(viewer);
             }
             return VIEWER_STAY;
+        case KEY_F7:
+            viewer->search_open = true;
+            viewer->search_failed = false;
+            return VIEWER_STAY;
+        case KEY_SHIFT_F7:
+            viewer_find_next(viewer, true, columns, rows);
+            return VIEWER_STAY;
         case KEY_CHAR:
             if ((unsigned char)input.character >= 32u && input.character != 127) {
                 char bytes[1] = {input.character};
@@ -1160,6 +1259,104 @@ static ViewerAction viewer_handle_edit_key(Viewer *viewer, Input input, int colu
 }
 
 #endif /* TINYFM_EDITOR */
+
+static void viewer_show_match(Viewer *viewer, uint64_t match, int columns, int rows)
+{
+    uint64_t line_start = viewer_previous_line_start(viewer, match + 1u);
+    size_t column = viewer_column_at(viewer, line_start, match);
+
+    viewer->match_offset = match;
+    viewer->match_valid = true;
+    viewer->search_open = false;
+    viewer->search_failed = false;
+#if TINYFM_EDITOR
+    if (viewer->editing) {
+        viewer_load_line_at(viewer, line_start);
+        size_t byte = (size_t)(match - line_start);
+        viewer->cursor_byte = byte < viewer->line_length ? byte : viewer->line_length;
+        viewer_sync_preferred_col(viewer);
+        viewer_ensure_cursor_visible(viewer, columns, rows);
+        if (viewer->wrap && columns > 0) {
+            viewer->top_offset = line_start;
+            viewer->left_column = column / (size_t)columns * (size_t)columns;
+            viewer_clamp_top(viewer, rows);
+        }
+        return;
+    }
+#else
+    (void)rows;
+#endif
+    viewer->top_offset = line_start;
+    if (viewer->wrap && columns > 0) {
+        viewer->left_column = column / (size_t)columns * (size_t)columns;
+    } else {
+        viewer->left_column = column;
+    }
+    viewer_clamp_top(viewer, rows);
+}
+
+static void viewer_find_next(Viewer *viewer, bool repeat, int columns, int rows)
+{
+    if (viewer->search_pattern[0] == '\0') {
+        viewer->search_open = true;
+        viewer->search_failed = false;
+        return;
+    }
+
+    uint64_t start = viewer->top_offset;
+    if (repeat && viewer->match_valid) {
+        start = viewer->match_offset + 1u;
+    }
+#if TINYFM_EDITOR
+    else if (viewer->editing) {
+        start = viewer->line_start + (uint64_t)viewer->cursor_byte;
+    }
+#endif
+
+    uint64_t match = 0;
+    if (viewer_search_from(viewer, start, &match)) {
+        viewer_show_match(viewer, match, columns, rows);
+        return;
+    }
+    viewer->match_valid = false;
+    viewer->search_open = true;
+    viewer->search_failed = true;
+}
+
+static ViewerAction viewer_handle_search_key(Viewer *viewer,
+                                              Input input,
+                                              int columns,
+                                              int rows)
+{
+    switch (input.key) {
+        case KEY_ESCAPE:
+        case KEY_F10:
+            viewer->search_open = false;
+            viewer->search_failed = false;
+            break;
+        case KEY_ENTER:
+        case KEY_SHIFT_F7:
+            viewer_find_next(viewer, false, columns, rows);
+            break;
+        case KEY_BACKSPACE:
+            text_erase_last(viewer->search_pattern);
+            viewer->match_valid = false;
+            viewer->search_failed = false;
+            break;
+        case KEY_CHAR:
+            if ((unsigned char)input.character >= 32u && input.character != 127) {
+                text_append_char(viewer->search_pattern,
+                                 sizeof(viewer->search_pattern),
+                                 input.character);
+                viewer->match_valid = false;
+                viewer->search_failed = false;
+            }
+            break;
+        default:
+            break;
+    }
+    return VIEWER_STAY;
+}
 
 bool viewer_is_editing(const Viewer *viewer)
 {
@@ -1223,6 +1420,8 @@ static Style syntax_role_style(SyntaxRole role)
 static SyntaxState draw_editor_line(Screen *screen,
                                     int row,
                                     int columns,
+                                    const Viewer *viewer,
+                                    uint64_t line_start,
                                     EditorLine text,
                                     size_t left_column,
                                     SyntaxLanguage language,
@@ -1249,6 +1448,9 @@ static SyntaxState draw_editor_line(Screen *screen,
             have_span = syntax_line_next(&syntax, &span);
         }
         Style style = have_span ? syntax_role_style(span.role) : STYLE_PANEL;
+        if (viewer_match_byte(viewer, line_start + (uint64_t)byte_index)) {
+            style = STYLE_SELECTED;
+        }
 
         if (codepoint == '\t') {
             size_t tab_stop = (visual_column + TAB_WIDTH) / TAB_WIDTH * TAB_WIDTH;
@@ -1410,7 +1612,7 @@ static void viewer_draw_key_bar(Screen *screen, const Viewer *viewer, int row, i
             {"4", "Edit", false},
             {"5", "", false},
             {"6", "", false},
-            {"7", "", false},
+            {"7", "Search", true},
             {"8", "", false},
             {"9", "", false},
             {"10", "Quit", true}
@@ -1426,12 +1628,49 @@ static void viewer_draw_key_bar(Screen *screen, const Viewer *viewer, int row, i
         {"4", "Edit", TINYFM_EDITOR},
         {"5", "", false},
         {"6", "", false},
-        {"7", "", false},
+        {"7", "Search", true},
         {"8", "", false},
         {"9", "", false},
         {"10", "Quit", true}
     };
     draw_key_bar(screen, row, columns, items, (int)(sizeof(items) / sizeof(items[0])));
+}
+
+static void viewer_draw_search_dialog(Screen *screen,
+                                      const Viewer *viewer,
+                                      int columns,
+                                      int rows,
+                                      int *cursor_x,
+                                      int *cursor_y)
+{
+    int dialog_width = DIALOG_PREFERRED_WIDTH;
+    if (dialog_width > columns - 4) {
+        dialog_width = columns - 4;
+    }
+    int x = (columns - dialog_width) / 2;
+    int y = (rows - 5) / 2;
+    int field_width = dialog_width - 4;
+
+    draw_dialog_frame(screen, x, y, dialog_width, 5, "Search");
+    screen_fill_rect(screen, x + 2, y + 1, field_width, 1, ' ', STYLE_DIALOG_FIELD);
+
+    const char *text = viewer->search_pattern;
+    int text_width = utf8_width(text);
+    if (text_width >= field_width) {
+        text = utf8_skip_columns(text, text_width - field_width + 1);
+    }
+    int drawn = screen_draw_text(screen, x + 2, y + 1, text, field_width, STYLE_DIALOG_FIELD);
+    if (viewer->search_failed) {
+        screen_fit_text(screen, x + 2, y + 2, "Not found", field_width, STYLE_DIALOG);
+    }
+    screen_fit_text(screen,
+                    x + 2,
+                    y + 3,
+                    "Enter - Find   Esc - Cancel",
+                    field_width,
+                    STYLE_DIALOG);
+    *cursor_x = x + 2 + drawn;
+    *cursor_y = y + 1;
 }
 
 void viewer_close(Viewer *viewer)
@@ -1533,6 +1772,8 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
                 syntax_state = draw_editor_line(screen,
                                                 row,
                                                 columns,
+                                                viewer,
+                                                this_line,
                                                 line,
                                                 viewer->left_column,
                                                 viewer->syntax.language,
@@ -1542,12 +1783,14 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
                 ++row;
             } else {
                 size_t width = line_display_width(line_from_buffer(line.text, line.length));
-                size_t offset = 0;
+                size_t offset = this_line == viewer->top_offset ? viewer->left_column : 0;
                 SyntaxState next_state = syntax_state;
                 do {
                     next_state = draw_editor_line(screen,
                                                   row,
                                                   columns,
+                                                  viewer,
+                                                  this_line,
                                                   line,
                                                   offset,
                                                   viewer->syntax.language,
@@ -1563,16 +1806,16 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
 #endif
         {
             if (!viewer->wrap) {
-                draw_viewer_line(screen, row, columns,
+                draw_viewer_line(screen, row, columns, viewer, this_line,
                                  viewer_line_reader(viewer, this_line), viewer->left_column);
                 viewer_track_cursor(viewer, this_line, row, viewer->left_column, columns,
                                     &cursor_x, &cursor_y);
                 ++row;
             } else {
                 size_t width = line_display_width(viewer_line_reader(viewer, this_line));
-                size_t offset = 0;
+                size_t offset = this_line == viewer->top_offset ? viewer->left_column : 0;
                 do {
-                    draw_viewer_line(screen, row, columns,
+                    draw_viewer_line(screen, row, columns, viewer, this_line,
                                      viewer_line_reader(viewer, this_line), offset);
                     viewer_track_cursor(viewer, this_line, row, offset, columns,
                                         &cursor_x, &cursor_y);
@@ -1597,6 +1840,8 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
                     (void)draw_editor_line(screen,
                                            row,
                                            columns,
+                                           viewer,
+                                           line_offset,
                                            line,
                                            viewer->left_column,
                                            viewer->syntax.language,
@@ -1604,7 +1849,7 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
                 } else
 #endif
                 {
-                    draw_viewer_line(screen, row, columns,
+                    draw_viewer_line(screen, row, columns, viewer, line_offset,
                                      viewer_line_reader(viewer, line_offset),
                                      viewer->left_column);
                 }
@@ -1616,7 +1861,13 @@ bool viewer_draw(Viewer *viewer, Terminal *terminal, Screen *screen, Scratch *sc
     }
 
     viewer_draw_key_bar(screen, viewer, rows - 1, columns);
-    terminal_set_cursor(terminal, cursor_x, cursor_y, viewer_is_editing(viewer));
+    if (viewer->search_open) {
+        viewer_draw_search_dialog(screen, viewer, columns, rows, &cursor_x, &cursor_y);
+    }
+    terminal_set_cursor(terminal,
+                        cursor_x,
+                        cursor_y,
+                        viewer->search_open || viewer_is_editing(viewer));
     return terminal_present(terminal, screen, scratch);
 }
 
@@ -1681,6 +1932,9 @@ static void viewer_scroll(Viewer *viewer, Key key, int rows)
         default:
             break;
     }
+    if (viewer->wrap) {
+        viewer->left_column = 0;
+    }
     viewer_clamp_top(viewer, rows);
 }
 
@@ -1688,6 +1942,9 @@ ViewerAction viewer_handle_key(Viewer *viewer, Input input, int columns, int row
 {
     if (!viewer->open) {
         return VIEWER_CLOSE;
+    }
+    if (viewer->search_open) {
+        return viewer_handle_search_key(viewer, input, columns, rows);
     }
 #if TINYFM_EDITOR
     if (viewer->editing) {
@@ -1713,6 +1970,13 @@ ViewerAction viewer_handle_key(Viewer *viewer, Input input, int columns, int row
         case KEY_F2:
             viewer->wrap = !viewer->wrap;
             viewer->left_column = 0;
+            break;
+        case KEY_F7:
+            viewer->search_open = true;
+            viewer->search_failed = false;
+            break;
+        case KEY_SHIFT_F7:
+            viewer_find_next(viewer, true, columns, rows);
             break;
 #if TINYFM_EDITOR
         case KEY_F4:

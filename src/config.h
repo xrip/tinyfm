@@ -66,6 +66,7 @@
 #define FAST_FIND_WIDTH 22
 #define FAST_FIND_HEIGHT 3
 #define FAST_FIND_FIELD_WIDTH 18
+#define SEARCH_PATTERN_BYTES 64u
 #define DRIVE_ITEM_WIDTH 4
 #define MIN_SCRATCH_BYTES 9600u
 #define ALIGN_SIZE(size, alignment) (((size) + (alignment) - 1u) & ~((alignment) - 1u))

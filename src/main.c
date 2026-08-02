@@ -210,6 +210,22 @@ static void panel_set_status(Panel *panel, const char *format, ...)
     va_end(arguments);
 }
 
+static void update_window_title(const App *app)
+{
+    const Panel *panel = &app->panels[app->active_panel];
+    char title[PATH_MAX + 20];
+    snprintf(title, sizeof(title), "%s - TinyFM", panel->path);
+#ifdef _WIN32
+    wchar_t wide_title[PATH_MAX + 20];
+    if (utf8_to_wide(title, wide_title, sizeof(wide_title) / sizeof(wide_title[0]))) {
+        SetConsoleTitleW(wide_title);
+    }
+#else
+    printf("\033]0;%s\007", title);
+    fflush(stdout);
+#endif
+}
+
 #ifdef _WIN32
 /* FILETIME is 100ns ticks from 1601-01-01; Unix time is seconds from 1970-01-01. */
 #define FILETIME_UNIX_EPOCH 116444736000000000ULL
@@ -2204,6 +2220,7 @@ static bool show_panels(App *app)
         app->running = false;
         return false;
     }
+    update_window_title(app);
     return true;
 }
 
@@ -2340,9 +2357,6 @@ static void move_selection(Panel *panel, Key key, int panel_width, int panel_hei
 
 static void activate_selection(App *app, Panel *panel)
 {
-#if !TINYFM_SHELL_SUPPORT
-    (void)app;
-#endif
     FileEntry *entry = panel_selected_entry(panel);
     if (entry == NULL) {
         return;
@@ -2360,7 +2374,9 @@ static void activate_selection(App *app, Panel *panel)
 #endif
 
     if (entry->kind == ENTRY_PARENT || entry->kind == ENTRY_DIRECTORY) {
-        panel_open_directory(panel, entry->name);
+        if (panel_open_directory(panel, entry->name)) {
+            update_window_title(app);
+        }
         return;
     }
 
@@ -2381,17 +2397,17 @@ static void activate_selection(App *app, Panel *panel)
 #endif
 }
 
-static void go_to_parent(Panel *panel)
+static bool go_to_parent(Panel *panel)
 {
 #if TINYFM_ZIP_SUPPORT
     if (panel_in_zip(panel)) {
-        panel_zip_go_parent(panel);
-        return;
+        return panel_zip_go_parent(panel);
     }
 #endif
     if (!path_is_root(panel->path)) {
-        panel_open_directory(panel, "..");
+        return panel_open_directory(panel, "..");
     }
+    return false;
 }
 
 static void refresh_panel(Panel *panel)
@@ -3090,6 +3106,7 @@ static void dialog_confirm_change_drive(App *app)
 
     if (panel_load(&app->panels[panel_index], root)) {
         app->active_panel = panel_index;
+        update_window_title(app);
     }
 }
 
@@ -3687,6 +3704,7 @@ static void handle_panel_key(App *app, Input input)
 
         case KEY_TAB:
             app->active_panel = 1 - app->active_panel;
+            update_window_title(app);
             break;
 
         case KEY_ENTER:
@@ -3705,11 +3723,13 @@ static void handle_panel_key(App *app, Input input)
 #if TINYFM_SHELL_SUPPORT
             if (app->command[0] != '\0') {
                 text_erase_last(app->command);
-            } else {
-                go_to_parent(active);
+            } else if (go_to_parent(active)) {
+                update_window_title(app);
             }
 #else
-            go_to_parent(active);
+            if (go_to_parent(active)) {
+                update_window_title(app);
+            }
 #endif
             break;
 
@@ -3840,6 +3860,7 @@ static void handle_panel_key(App *app, Input input)
         case KEY_CTRL_F8:
         case KEY_CTRL_F9:
 #endif
+        case KEY_SHIFT_F7: /* Search repeat is active only in a viewer. */
         case KEY_NONE:
             break;
     }
@@ -3974,6 +3995,7 @@ int tinyfm_run(int argument_count,
         fprintf(stderr, "tinyfm: cannot enter terminal UI\n");
         goto shutdown;
     }
+    update_window_title(app);
     exit_code = EXIT_SUCCESS;
 
     while (app->running) {

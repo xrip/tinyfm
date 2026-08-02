@@ -648,9 +648,15 @@ static Input decode_windows_key(const KEY_EVENT_RECORD *event)
         }
     }
 
-    if (shift && !ctrl && !alt && vk == VK_F6) {
-        input.key = KEY_SHIFT_F6;
-        return input;
+    if (shift && !ctrl && !alt) {
+        if (vk == VK_F6) {
+            input.key = KEY_SHIFT_F6;
+            return input;
+        }
+        if (vk == VK_F7) {
+            input.key = KEY_SHIFT_F7;
+            return input;
+        }
     }
 
     switch (vk) {
@@ -1240,11 +1246,15 @@ static void read_escape_sequence(Input *input)
                     default: return;
                 }
             }
-            /* Only Shift+F6 is bound; other shifted keys keep falling
-             * through to the plain key below. */
-            if (modifier == 2 && number == 17) {
-                input->key = KEY_SHIFT_F6;
-                return;
+            if (modifier == 2) {
+                if (number == 17) {
+                    input->key = KEY_SHIFT_F6;
+                    return;
+                }
+                if (number == 18) {
+                    input->key = KEY_SHIFT_F7;
+                    return;
+                }
             }
             if (modifier == 5) {
                 switch (number) {

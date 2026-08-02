@@ -29,8 +29,13 @@ typedef struct {
     char window[VIEWER_WINDOW_BYTES];
     size_t left_column;
     char path[PATH_MAX];
-    bool open;
-    bool wrap;
+    uint64_t match_offset;
+    char search_pattern[SEARCH_PATTERN_BYTES];
+    bool open : 1;
+    bool wrap : 1;
+    bool search_open : 1;
+    bool search_failed : 1;
+    bool match_valid : 1;
 
 #if TINYFM_EDITOR
     /* Editor state. The whole file is read into edit_buf when editing
